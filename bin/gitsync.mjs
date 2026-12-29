@@ -162,15 +162,32 @@ function buildWorkflowYaml({ giteeOwner, giteeRepo, createIfMissing, scriptText 
   ].join('\n');
 }
 
+function quoteShellArg(a) {
+  return `"${String(a).replace(/(["\\])/g, '\\$1')}"`;
+}
+
+function runGh(args, options = {}) {
+  if (process.platform === 'win32') {
+    const cmdLine = ['gh', ...args.map(quoteShellArg)].join(' ');
+    return spawnSync(cmdLine, { ...options, shell: true });
+  }
+  return spawnSync('gh', args, options);
+}
+
+function isValidRepoSlug(repoSlug) {
+  return typeof repoSlug === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoSlug);
+}
+
 function isGhReady() {
-  const ver = spawnSync('gh', ['--version'], { stdio: 'ignore' });
+  const ver = runGh(['--version'], { stdio: 'ignore' });
   if (ver.error || ver.status !== 0) return false;
-  const auth = spawnSync('gh', ['auth', 'status'], { stdio: 'ignore' });
+  const auth = runGh(['auth', 'status'], { stdio: 'ignore' });
   return !auth.error && auth.status === 0;
 }
 
 function setSecretViaGh(repoSlug, token) {
-  const r = spawnSync('gh', ['secret', 'set', 'GITEE_TOKEN', '--repo', repoSlug], {
+  if (!isValidRepoSlug(repoSlug)) return false;
+  const r = runGh(['secret', 'set', 'GITEE_TOKEN', '--repo', repoSlug], {
     input: token,
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -181,7 +198,7 @@ function setSecretViaGh(repoSlug, token) {
 function printManualSecretGuide(repoSlug) {
   const repoPart = repoSlug || '<OWNER>/<REPO>';
   console.log('\n请手动完成 1 个 Secret 配置（全程只需这一个 Secret）：');
-  console.log('  1. 打开 Gitee 私人令牌页并勾选 projects 权限（建议同时勾选 user_info 用于查询用户名，projects 已包含读取权限）：');
+  console.log('  1. 打开 Gitee 私人令牌页并勾选 projects（仓库读写）和 user_info（读取用户名，默认已勾选）权限：');
   console.log('     https://gitee.com/profile/personal_access_tokens');
   console.log('  2. 打开 GitHub 仓库新增 Secret 页面，名称填写 GITEE_TOKEN，值粘贴上面的令牌：');
   console.log(`     https://github.com/${repoPart}/settings/secrets/actions/new`);

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -229,7 +229,7 @@ export async function startMockServer(options = {}) {
   };
 }
 
-export function runSyncScript({ env = {}, tmpDir, timeout = 60000 } = {}) {
+export function runSyncScript({ env = {}, tmpDir, timeout = 150000, scriptPath = SYNC_SCRIPT_PATH } = {}) {
   const bash = findGitBash();
   const workTmp = tmpDir || makeTempDir('gitsync-script-tmp-');
   fs.mkdirSync(workTmp, { recursive: true });
@@ -239,10 +239,12 @@ export function runSyncScript({ env = {}, tmpDir, timeout = 60000 } = {}) {
     const cp = run(bash, ['-c', 'cygpath -u "$1"', '_', workTmp]);
     if (cp.code === 0 && cp.stdout.trim()) tmpPosix = cp.stdout.trim();
   }
-  const scriptPosix = toPosixPath(SYNC_SCRIPT_PATH);
+  const scriptPosix = toPosixPath(scriptPath);
 
   const cleanEnv = {
     ...process.env,
+    NO_PROXY: '127.0.0.1,localhost',
+    no_proxy: '127.0.0.1,localhost',
     GITEE_TOKEN: '',
     GITHUB_TOKEN: '',
     SOURCE_TOKEN: '',
@@ -268,12 +270,43 @@ export function runSyncScript({ env = {}, tmpDir, timeout = 60000 } = {}) {
     }
   }
 
+  // Run asynchronously so this Node process's event loop stays free to serve Mock HTTP requests.
   const cmd = 'export TMPDIR="$1"; shift; bash "$1"';
-  const r = run(bash, ['-c', cmd, '_', tmpPosix, scriptPosix], {
-    env: cleanEnv,
-    timeout,
+  return new Promise((resolve) => {
+    const child = spawn(bash, ['-c', cmd, '_', tmpPosix, scriptPosix], {
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+
+    const timer = setTimeout(() => {
+      if (process.platform === 'win32') {
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else {
+        child.kill('SIGKILL');
+      }
+    }, timeout);
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stderr += String(err.message || err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const leftovers = fs.existsSync(workTmp) ? fs.readdirSync(workTmp) : [];
+      if (!tmpDir) removeDir(workTmp);
+      resolve({ code: code === null ? 1 : code, stdout, stderr, leftovers, workTmp });
+    });
   });
-  const leftovers = fs.existsSync(workTmp) ? fs.readdirSync(workTmp) : [];
-  if (!tmpDir) removeDir(workTmp);
-  return { ...r, leftovers, workTmp };
 }

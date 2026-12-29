@@ -55,7 +55,7 @@ jobs:
           CONFLICT_ISSUE_TITLE="[GitSync] 同步冲突待处理"
 
           if [ -z "$GITEE_TOKEN" ]; then
-            echo "错误：必须设置 GITEE_TOKEN（Gitee 私人令牌，需 projects 权限）。" >&2
+            echo "错误：必须设置 GITEE_TOKEN（Gitee 私人令牌，需 projects 权限；自动识别用户名需 user_info 权限）。" >&2
             exit 1
           fi
 
@@ -94,12 +94,12 @@ jobs:
           export GIT_TERMINAL_PROMPT=0
           export GCM_INTERACTIVE=Never
 
-          sanitize() {
-            local s="$1"
+          sanitize_into() {
+            local s="$2"
             if [ -n "${GITEE_TOKEN:-}" ]; then s="${s//"$GITEE_TOKEN"/***}"; fi
             if [ -n "${SOURCE_TOKEN:-}" ]; then s="${s//"$SOURCE_TOKEN"/***}"; fi
             if [ -n "${GITHUB_TOKEN:-}" ]; then s="${s//"$GITHUB_TOKEN"/***}"; fi
-            printf '%s' "$s"
+            printf -v "$1" '%s' "$s"
           }
 
           with_auth() {
@@ -136,6 +136,8 @@ jobs:
             {
               printf 'url = "%s"\n' "$url"
               printf 'request = "%s"\n' "$method"
+              printf 'connect-timeout = 10\n'
+              printf 'max-time = 30\n'
             } > "$CURL_CONF"
             if [ "$kind" = "gitee" ]; then
               printf 'header = "Content-Type: application/json"\n' >> "$CURL_CONF"
@@ -154,8 +156,11 @@ jobs:
               rc=$?
             fi
             if [ "$rc" -ne 0 ]; then
-              err=$(cat "$CURL_ERR_FILE" 2>/dev/null || true)
-              err=$(sanitize "$err")
+              err=""
+              if [ -f "$CURL_ERR_FILE" ]; then
+                err=$(<"$CURL_ERR_FILE")
+                sanitize_into err "$err"
+              fi
               echo "HTTP 网络请求失败：${err}" >&2
               RESP_CODE="000"
               return 1
@@ -173,14 +178,10 @@ jobs:
           # 1. Resolve token login, GITEE_OWNER and GITEE_AUTH_USER
           TOKEN_LOGIN=""
           if [ -z "$GITEE_AUTH_USER" ] || [ -z "$GITEE_OWNER" ] || [ "$CREATE_IF_MISSING" = "true" ]; then
-            if ! gitee_api GET "/api/v5/user"; then
-              echo "错误：访问 Gitee API 获取令牌用户信息失败，请检查网络或 GITEE_BASE_URL。" >&2
-              exit 1
-            fi
-            if [[ ! "$RESP_CODE" =~ ^2 ]]; then
+            if ! gitee_api GET "/api/v5/user" || [[ ! "$RESP_CODE" =~ ^2 ]]; then
               api_msg=$(FIELD_NAME="message" json_field < "$RESP_FILE" 2>/dev/null || true)
-              api_msg=$(sanitize "$api_msg")
-              echo "错误：Gitee 令牌校验失败（HTTP ${RESP_CODE}）${api_msg:+：$api_msg}。请确认令牌有效且已勾选 projects 权限。" >&2
+              sanitize_into api_msg "$api_msg"
+              echo "错误：访问 Gitee /user 校验令牌或查询用户名失败（HTTP ${RESP_CODE}）${api_msg:+：$api_msg}。请确认令牌有效且已勾选 user_info（查询用户名，默认已勾）与 projects（仓库）权限；若无 user_info 权限且已明确目标属主与认证账号，可同时指定 GITEE_AUTH_USER 与 GITEE_OWNER 跳过 /user 查询。" >&2
               exit 1
             fi
             TOKEN_LOGIN=$(FIELD_NAME="login" json_field < "$RESP_FILE" 2>/dev/null || true)
@@ -247,7 +248,7 @@ jobs:
             for attempt in 1 2 3; do
               out=$(with_auth "$remote" -C "$REPO_DIR" fetch "$remote" "$@" 2>&1)
               rc=$?
-              out=$(sanitize "$out")
+              sanitize_into out "$out"
               if [ "$rc" -eq 0 ]; then
                 return 0
               fi
@@ -282,30 +283,19 @@ jobs:
             fi
           done <<< "$prev_snapshot_text"
 
-          list_union_refs() {
-            local kind="$1" prefix_gh prefix_g ref
-            if [ "$kind" = "branch" ]; then
-              prefix_gh="refs/remotes/gh/heads/"
-              prefix_g="refs/remotes/gitee/heads/"
-            else
-              prefix_gh="refs/remotes/gh/tags/"
-              prefix_g="refs/remotes/gitee/tags/"
-            fi
-            {
-              git -C "$REPO_DIR" for-each-ref --format='%(refname)' "$prefix_gh"
-              git -C "$REPO_DIR" for-each-ref --format='%(refname)' "$prefix_g"
-            } | while IFS= read -r ref; do
-              case "$ref" in
-                "${prefix_gh}"*) printf '%s\n' "${ref#"$prefix_gh"}" ;;
-                "${prefix_g}"*) printf '%s\n' "${ref#"$prefix_g"}" ;;
-              esac
-            done | sort -u
+          declare -A GH_BRANCHES=() G_BRANCHES=() GH_TAGS=() G_TAGS=()
+          load_ref_map() {
+            local prefix="$1" arr_name="$2" ref oid
+            local -n map_ref="$arr_name"
+            while IFS=' ' read -r ref oid; do
+              [ -z "$ref" ] || [ -z "$oid" ] && continue
+              map_ref["${ref#"$prefix"}"]="$oid"
+            done < <(git -C "$REPO_DIR" for-each-ref --format='%(refname) %(objectname)' "$prefix")
           }
-
-          get_remote_oid() {
-            local ref="$1"
-            git -C "$REPO_DIR" rev-parse --verify -q "$ref" 2>/dev/null || true
-          }
+          load_ref_map "refs/remotes/gh/heads/" "GH_BRANCHES"
+          load_ref_map "refs/remotes/gitee/heads/" "G_BRANCHES"
+          load_ref_map "refs/remotes/gh/tags/" "GH_TAGS"
+          load_ref_map "refs/remotes/gitee/tags/" "G_TAGS"
 
           # push_ref <remote> <oid> <dst_ref> <label> -> 0 ok, 2 deferred, 1 hard failure
           HARD_FAILED=0
@@ -315,7 +305,7 @@ jobs:
             for attempt in 1 2 3; do
               out=$(with_auth "$remote" -C "$REPO_DIR" push "$remote" "${oid}:${dst}" 2>&1)
               rc=$?
-              out=$(sanitize "$out")
+              sanitize_into out "$out"
               if [ "$rc" -eq 0 ]; then
                 echo "已推送 ${label} -> ${remote}"
                 return 0
@@ -338,11 +328,11 @@ jobs:
           CONFLICT_TAGS=()
 
           # 5. Sync branches
-          branches=$(list_union_refs branch)
+          branches=$(printf '%s\n' "${!GH_BRANCHES[@]}" "${!G_BRANCHES[@]}" | sed '/^$/d' | sort -u)
           while IFS= read -r b; do
             [ -z "$b" ] && continue
-            sha_gh=$(get_remote_oid "refs/remotes/gh/heads/${b}")
-            sha_g=$(get_remote_oid "refs/remotes/gitee/heads/${b}")
+            sha_gh="${GH_BRANCHES[$b]:-}"
+            sha_g="${G_BRANCHES[$b]:-}"
             in_gh=0; [ -n "$sha_gh" ] && in_gh=1
             in_g=0; [ -n "$sha_g" ] && in_g=1
 
@@ -354,32 +344,30 @@ jobs:
 
             if [ "$in_gh" = "1" ] && [ "$in_g" = "1" ]; then
               next_code="11"
-              if [ "$sha_gh" = "$sha_g" ]; then
-                continue
-              fi
-              if git -C "$REPO_DIR" merge-base --is-ancestor "$sha_gh" "$sha_g" >/dev/null 2>&1; then
-                push_ref gh "$sha_g" "$dst" "分支 ${b}（Gitee 快进）" || true
-              elif git -C "$REPO_DIR" merge-base --is-ancestor "$sha_g" "$sha_gh" >/dev/null 2>&1; then
-                push_ref gitee "$sha_gh" "$dst" "分支 ${b}（GitHub 快进）" || true
-              else
-                if ! git -C "$REPO_DIR" merge-base "$sha_gh" "$sha_g" >/dev/null 2>&1; then
+              if [ "$sha_gh" != "$sha_g" ]; then
+                if git -C "$REPO_DIR" merge-base --is-ancestor "$sha_gh" "$sha_g" >/dev/null 2>&1; then
+                  push_ref gh "$sha_g" "$dst" "分支 ${b}（Gitee 快进）" || true
+                elif git -C "$REPO_DIR" merge-base --is-ancestor "$sha_g" "$sha_gh" >/dev/null 2>&1; then
+                  push_ref gitee "$sha_gh" "$dst" "分支 ${b}（GitHub 快进）" || true
+                elif ! git -C "$REPO_DIR" merge-base "$sha_gh" "$sha_g" >/dev/null 2>&1; then
                   CONFLICT_BRANCHES+=("${b}（两端历史无共同祖先，未自动合并）")
-                  continue
-                fi
-                merge_out=$(git -C "$REPO_DIR" merge-tree --write-tree "$sha_gh" "$sha_g" 2>&1)
-                merge_rc=$?
-                if [ "$merge_rc" -eq 0 ]; then
-                  tree_oid=$(printf '%s\n' "$merge_out" | head -n 1 | tr -d '\r')
-                  merge_sha=$(printf 'Merge branch %s between GitHub and Gitee\n' "$b" | git -C "$REPO_DIR" commit-tree "$tree_oid" -p "$sha_gh" -p "$sha_g")
-                  echo "分支 ${b} 分叉已自动合并（${merge_sha}），推送到两端。"
-                  push_ref gh "$merge_sha" "$dst" "合并分支 ${b}" || true
-                  push_ref gitee "$merge_sha" "$dst" "合并分支 ${b}" || true
-                elif printf '%s' "$merge_out" | grep -qi 'usage:'; then
-                  HARD_FAILED=1
-                  merge_out=$(sanitize "$merge_out")
-                  echo "错误：执行 git merge-tree 失败：${merge_out}" >&2
                 else
-                  CONFLICT_BRANCHES+=("$b")
+                  merge_out=$(git -C "$REPO_DIR" merge-tree --write-tree "$sha_gh" "$sha_g" 2>&1)
+                  merge_rc=$?
+                  if [ "$merge_rc" -eq 0 ]; then
+                    tree_oid="${merge_out%%$'\n'*}"
+                    tree_oid="${tree_oid%$'\r'}"
+                    merge_sha=$(printf 'Merge branch %s between GitHub and Gitee\n' "$b" | git -C "$REPO_DIR" commit-tree "$tree_oid" -p "$sha_gh" -p "$sha_g")
+                    echo "分支 ${b} 分叉已自动合并（${merge_sha}），推送到两端。"
+                    push_ref gh "$merge_sha" "$dst" "合并分支 ${b}" || true
+                    push_ref gitee "$merge_sha" "$dst" "合并分支 ${b}" || true
+                  elif printf '%s' "$merge_out" | grep -qi 'usage:'; then
+                    HARD_FAILED=1
+                    sanitize_into merge_out "$merge_out"
+                    echo "错误：执行 git merge-tree 失败：${merge_out}" >&2
+                  else
+                    CONFLICT_BRANCHES+=("$b")
+                  fi
                 fi
               fi
             elif [ "$in_gh" = "1" ] && [ "$in_g" = "0" ]; then
@@ -410,11 +398,11 @@ jobs:
           done <<< "$branches"
 
           # 6. Sync tags
-          tags=$(list_union_refs tag)
+          tags=$(printf '%s\n' "${!GH_TAGS[@]}" "${!G_TAGS[@]}" | sed '/^$/d' | sort -u)
           while IFS= read -r t; do
             [ -z "$t" ] && continue
-            sha_gh=$(get_remote_oid "refs/remotes/gh/tags/${t}")
-            sha_g=$(get_remote_oid "refs/remotes/gitee/tags/${t}")
+            sha_gh="${GH_TAGS[$t]:-}"
+            sha_g="${G_TAGS[$t]:-}"
             in_gh=0; [ -n "$sha_gh" ] && in_gh=1
             in_g=0; [ -n "$sha_g" ] && in_g=1
 
@@ -462,11 +450,11 @@ jobs:
             [ -z "$key" ] && continue
             val="${NEXT_STATE[$key]}"
             [ "$val" = "00" ] && continue
-            snapshot_text+="${key} ${val}"$'\n'
+            snapshot_text+="${key%%:*} ${key#*:} ${val:0:1} ${val:1:1}"$'\n'
           done < <(printf '%s\n' "${!NEXT_STATE[@]}" | sort -u)
 
-          prev_normalized=$(printf '%s' "$prev_snapshot_text" | sed '/^[[:space:]]*$/d' | sort)
-          next_normalized=$(printf '%s' "$snapshot_text" | sed '/^[[:space:]]*$/d' | sort)
+          prev_normalized="${prev_snapshot_text%$'\n'}"
+          next_normalized="${snapshot_text%$'\n'}"
 
           if [ "$prev_normalized" != "$next_normalized" ] || [ -z "$prev_state_sha" ]; then
             blob_sha=$(printf '%s' "$snapshot_text" | git -C "$REPO_DIR" hash-object -w --stdin)
@@ -481,7 +469,16 @@ jobs:
 
           # 8. Align Gitee default branch with GitHub (best-effort, warnings only)
           if [ -n "$GITEE_OWNER" ] && [ -n "$GITEE_REPO" ]; then
-            gh_default=$(with_auth gh -C "$REPO_DIR" ls-remote --symref gh HEAD 2>/dev/null | head -n 1 | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\)[[:space:]].*/\1/p' || true)
+            gh_ls_out=$(with_auth gh -C "$REPO_DIR" ls-remote --symref gh HEAD 2>/dev/null || true)
+            gh_first_line="${gh_ls_out%%$'\n'*}"
+            gh_first_line="${gh_first_line%$'\r'}"
+            gh_default=""
+            case "$gh_first_line" in
+              ref:\ refs/heads/*)
+                gh_default="${gh_first_line#ref: refs/heads/}"
+                gh_default="${gh_default%%[[:space:]]*}"
+                ;;
+            esac
             if [ -n "$gh_default" ]; then
               if gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}" && [[ "$RESP_CODE" =~ ^2 ]]; then
                 g_default=$(FIELD_NAME="default_branch" json_field < "$RESP_FILE" 2>/dev/null || true)
@@ -525,7 +522,7 @@ jobs:
 
           patch_issue() {
             local number="$1" payload="$2"
-            curl_run PATCH "/repos/${GITHUB_REPOSITORY}/issues/${number}" "$payload" github
+            curl_run PATCH "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${number}" "$payload" github
           }
 
           if [ -n "$GITHUB_TOKEN" ] && [ -n "$GITHUB_REPOSITORY" ]; then

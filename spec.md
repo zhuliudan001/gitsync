@@ -28,8 +28,8 @@
 `scripts/sync.sh` SHALL 将 GitHub 源仓库与 Gitee 目标仓库的**分支（`refs/heads/*`）和标签（`refs/tags/*`）双向收敛一致**：任何一端的新增分支/标签同步到另一端；两端都有的分支若 SHA 不同则通过快进或自动合并收敛；**不传播删除、不复活已删除引用**；**绝不强制推送（push 时一律不加 `+`，不使用 `--mirror` 或 `--prune`）覆盖分支或标签**；SHALL NOT 推送或合并 `refs/pull/*`、`refs/gitsync/*` 等其他命名空间引用。
 
 支持的输入环境变量：
-- `GITEE_TOKEN`（必填）：Gitee 私人令牌（需勾选 `projects` 权限）。
-- `GITEE_OWNER`（可选）：Gitee 目标用户名或组织名；缺省取令牌对应账号的 `login`。
+- `GITEE_TOKEN`（必填）：Gitee 私人令牌（需勾选 `projects` 权限；未显式指定 `GITEE_OWNER`/`GITEE_AUTH_USER` 需调用 `/user` 自动识别用户名时需 `user_info` 权限，通常默认勾选）。
+- `GITEE_OWNER`（可选）：Gitee 目标用户名或组织名；缺省取令牌对应账号的 `login`。当 `GITEE_OWNER` 或 `GITEE_AUTH_USER` 缺省或开启 `CREATE_IF_MISSING` 时需查询 `/user`，查询失败必须报错退出（同时指定 `GITEE_AUTH_USER` 与 `GITEE_OWNER` 可跳过 `/user` 查询）。
 - `GITEE_REPO`（可选）：Gitee 目标仓库名；缺省取 `GITHUB_REPOSITORY` 中 `/` 后的仓库名（两者皆无时校验报错）。
 - `GITEE_AUTH_USER`（可选）：Gitee HTTPS 认证用户名，默认取令牌查询到的 `login`（注意组织仓库推送时认证用户名仍须为个人 `login` 而非组织名；若显式提供了 `GITEE_AUTH_USER` 和 `GITEE_OWNER` 则无需调用 `/api/v5/user`）。
 - `GITEE_BASE_URL`（可选，默认 `https://gitee.com`）：Gitee API 基础地址。

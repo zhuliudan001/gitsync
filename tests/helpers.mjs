@@ -40,7 +40,8 @@ export function run(cmd, args, options = {}) {
     encoding: 'utf8',
     timeout: 60000,
     ...options,
-    env: { ...process.env, ...options.env },
+    // 固定 C locale：Git 的冲突/错误文本会随系统语言本地化，测试断言依赖英文输出。
+    env: { ...process.env, LC_ALL: 'C', LANG: 'C', ...options.env },
   });
   return {
     code: r.status === null ? (r.error ? 1 : -1) : r.status,
@@ -71,7 +72,17 @@ export function makeTempDir(prefix = 'gitsync-test-') {
 }
 
 export function removeDir(dir) {
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  // 并发跑用例时会同时删除多个临时目录，容器/文件系统偶尔返回 EAGAIN、EBUSY 等瞬时错误
+  // （Node 内置重试不覆盖 EAGAIN），这里补一层有界重试；仍失败则放弃，不让清理拖垮用例。
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      return;
+    } catch (err) {
+      if (attempt === 4) return;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }
+  }
 }
 
 export function initBareRepo(dir) {
@@ -243,6 +254,8 @@ export function runSyncScript({ env = {}, tmpDir, timeout = 150000, scriptPath =
 
   const cleanEnv = {
     ...process.env,
+    LC_ALL: 'C',
+    LANG: 'C',
     NO_PROXY: '127.0.0.1,localhost',
     no_proxy: '127.0.0.1,localhost',
     GITEE_TOKEN: '',

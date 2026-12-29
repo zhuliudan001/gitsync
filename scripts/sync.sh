@@ -67,6 +67,12 @@ sanitize_into() {
   printf -v "$1" '%s' "$s"
 }
 
+# 认证失败、权限不足、保护分支、仓库不存在等确定性失败，重试也不会成功：
+# 直接判为硬失败，避免每个引用白等 3+6 秒（引用较多时足以撞上工作流超时）。
+is_retryable_failure() {
+  ! printf '%s' "$1" | grep -Eqi 'terminal prompts disabled|Authentication failed|Permission denied|could not read (Username|Password)|\[remote rejected\]|hook declined|protected branch|Repository not found|does not appear to be a git repository|returned error: (401|403)'
+}
+
 with_auth() {
   local target="$1"
   shift
@@ -181,7 +187,7 @@ if [ "$CREATE_IF_MISSING" = "true" ]; then
     repo_body=$(REPO_NAME="$GITEE_REPO" node -e 'process.stdout.write(JSON.stringify({name: process.env.REPO_NAME, auto_init: false}))')
     if ! gitee_api POST "/api/v5/user/repos" "$repo_body" || [[ ! "$RESP_CODE" =~ ^2 ]]; then
       api_msg=$(FIELD_NAME="message" json_field < "$RESP_FILE" 2>/dev/null || true)
-      api_msg=$(sanitize "$api_msg")
+      sanitize_into api_msg "$api_msg"
       echo "错误：自动创建 Gitee 仓库 ${GITEE_OWNER}/${GITEE_REPO} 失败（HTTP ${RESP_CODE}）${api_msg:+：$api_msg}。" >&2
       exit 1
     fi
@@ -217,6 +223,9 @@ fetch_remote() {
     if [ "$rc" -eq 0 ]; then
       return 0
     fi
+    if ! is_retryable_failure "$out"; then
+      break
+    fi
     if [ "$attempt" -lt 3 ]; then
       sleep $((attempt * 3))
     fi
@@ -225,10 +234,29 @@ fetch_remote() {
   return 1
 }
 
-fetch_remote gh "+refs/heads/*:refs/remotes/gh/heads/*" "+refs/tags/*:refs/remotes/gh/tags/*" || exit 1
+# GitHub 分支、标签与上次状态快照合并到同一次 fetch，省掉一次独立网络往返。
+# 状态快照用命名空间通配符拉取而非精确 refspec：首次运行时远端尚无该引用，
+# 精确 refspec 会让整次 fetch 失败，通配符无匹配时则是静默的空操作。
+STATE_NS="${STATE_REF%/*}"
+STATE_NS_OK=0
+case "$STATE_NS" in
+  refs|refs/heads|refs/tags|refs/remotes) ;;
+  refs/?*) STATE_NS_OK=1 ;;
+esac
+GH_FETCH_SPECS=(
+  "+refs/heads/*:refs/remotes/gh/heads/*"
+  "+refs/tags/*:refs/remotes/gh/tags/*"
+)
+if [ "$STATE_NS_OK" = "1" ]; then
+  GH_FETCH_SPECS+=("+${STATE_NS}/*:${STATE_NS}/*")
+fi
+fetch_remote gh "${GH_FETCH_SPECS[@]}" || exit 1
 fetch_remote gitee "+refs/heads/*:refs/remotes/gitee/heads/*" "+refs/tags/*:refs/remotes/gitee/tags/*" || exit 1
 
-with_auth gh -C "$REPO_DIR" fetch gh "+${STATE_REF}:${STATE_REF}" >/dev/null 2>&1 || true
+# 自定义 STATE_REF 层级过浅或与分支/标签命名空间重叠时退回单独拉取（缺失时忽略）。
+if [ "$STATE_NS_OK" != "1" ]; then
+  with_auth gh -C "$REPO_DIR" fetch gh "+${STATE_REF}:${STATE_REF}" >/dev/null 2>&1 || true
+fi
 
 # 4. Load previous state snapshot
 declare -A PREV_STATE=()
@@ -279,6 +307,9 @@ push_ref() {
       echo "提示：推送 ${label} -> ${remote} 因远端并发更新被拒绝（non-fast-forward），跳过本轮、下轮自动收敛。"
       return 2
     fi
+    if ! is_retryable_failure "$out"; then
+      break
+    fi
     if [ "$attempt" -lt 3 ]; then
       sleep $((attempt * 3))
     fi
@@ -310,12 +341,14 @@ while IFS= read -r b; do
   if [ "$in_gh" = "1" ] && [ "$in_g" = "1" ]; then
     next_code="11"
     if [ "$sha_gh" != "$sha_g" ]; then
-      if git -C "$REPO_DIR" merge-base --is-ancestor "$sha_gh" "$sha_g" >/dev/null 2>&1; then
-        push_ref gh "$sha_g" "$dst" "分支 ${b}（Gitee 快进）" || true
-      elif git -C "$REPO_DIR" merge-base --is-ancestor "$sha_g" "$sha_gh" >/dev/null 2>&1; then
-        push_ref gitee "$sha_gh" "$dst" "分支 ${b}（GitHub 快进）" || true
-      elif ! git -C "$REPO_DIR" merge-base "$sha_gh" "$sha_g" >/dev/null 2>&1; then
+      # 一次 merge-base 同时判定祖先关系与是否存在共同祖先，替代原来 2~3 次子进程。
+      mb_sha=$(git -C "$REPO_DIR" merge-base "$sha_gh" "$sha_g" 2>/dev/null || true)
+      if [ -z "$mb_sha" ]; then
         CONFLICT_BRANCHES+=("${b}（两端历史无共同祖先，未自动合并）")
+      elif [ "$mb_sha" = "$sha_gh" ]; then
+        push_ref gh "$sha_g" "$dst" "分支 ${b}（Gitee 快进）" || true
+      elif [ "$mb_sha" = "$sha_g" ]; then
+        push_ref gitee "$sha_gh" "$dst" "分支 ${b}（GitHub 快进）" || true
       else
         merge_out=$(git -C "$REPO_DIR" merge-tree --write-tree "$sha_gh" "$sha_g" 2>&1)
         merge_rc=$?
@@ -326,10 +359,11 @@ while IFS= read -r b; do
           echo "分支 ${b} 分叉已自动合并（${merge_sha}），推送到两端。"
           push_ref gh "$merge_sha" "$dst" "合并分支 ${b}" || true
           push_ref gitee "$merge_sha" "$dst" "合并分支 ${b}" || true
-        elif printf '%s' "$merge_out" | grep -qi 'usage:'; then
+        elif [ "$merge_rc" -eq 129 ]; then
+          # Git < 2.38 不支持 --write-tree，用法错误固定退出码 129（比匹配可能被本地化的 usage 文本可靠）。
           HARD_FAILED=1
           sanitize_into merge_out "$merge_out"
-          echo "错误：执行 git merge-tree 失败：${merge_out}" >&2
+          echo "错误：git merge-tree --write-tree 不可用（需要 Git >= 2.38）：${merge_out}" >&2
         else
           CONFLICT_BRANCHES+=("$b")
         fi
@@ -340,7 +374,8 @@ while IFS= read -r b; do
       if push_ref gitee "$sha_gh" "$dst" "新增分支 ${b}（GitHub -> Gitee）"; then
         next_code="11"
       else
-        next_code="10"
+        # 推送未成功时沿用上轮状态（通常 00=从未见过）：记成 (1,0) 会让下轮误判为“对端已删除”而永久不再重试。
+        next_code="$prev_code"
       fi
     else
       echo "分支 ${b} 在 Gitee 已被删除，按“不传播删除”保持 GitHub 单边存在（不回推复活）。"
@@ -352,7 +387,7 @@ while IFS= read -r b; do
       if push_ref gh "$sha_g" "$dst" "新增分支 ${b}（Gitee -> GitHub）"; then
         next_code="11"
       else
-        next_code="01"
+        next_code="$prev_code"
       fi
     else
       echo "分支 ${b} 在 GitHub 已被删除，按“不传播删除”保持 Gitee 单边存在（不回推复活）。"
@@ -388,7 +423,8 @@ while IFS= read -r t; do
       if push_ref gitee "$sha_gh" "$dst" "新增标签 ${t}（GitHub -> Gitee）"; then
         next_code="11"
       else
-        next_code="10"
+        # 同分支：推送未成功时沿用上轮状态，避免下轮误判为“对端已删除”而不再重试。
+        next_code="$prev_code"
       fi
     else
       echo "标签 ${t} 在 Gitee 已被删除，按“不传播删除”保持 GitHub 单边存在（不回推复活）。"
@@ -399,7 +435,7 @@ while IFS= read -r t; do
       if push_ref gh "$sha_g" "$dst" "新增标签 ${t}（Gitee -> GitHub）"; then
         next_code="11"
       else
-        next_code="01"
+        next_code="$prev_code"
       fi
     else
       echo "标签 ${t} 在 GitHub 已被删除，按“不传播删除”保持 Gitee 单边存在（不回推复活）。"
@@ -533,8 +569,7 @@ if [ -n "$GITHUB_TOKEN" ] && [ -n "$GITHUB_REPOSITORY" ]; then
         fi
       done
     else
-      post_payload=$(PAYLOAD_TITLE="$CONFLICT_ISSUE_TITLE" PAYLOAD_BODY="$body_text" node -e 'process.stdout.write(JSON.stringify({title: process.env.PAYLOAD_TITLE, body: process.env.PAYLOAD_BODY}))')
-      if curl_run POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues" "$post_payload" github && [[ "$RESP_CODE" =~ ^2 ]]; then
+      if curl_run POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues" "$payload" github && [[ "$RESP_CODE" =~ ^2 ]]; then
         new_num=$(FIELD_NAME="number" json_field < "$RESP_FILE" 2>/dev/null || true)
         echo "已创建 GitHub 冲突 Issue #${new_num:-?}。"
       else

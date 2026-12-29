@@ -179,8 +179,7 @@ function isValidRepoSlug(repoSlug) {
 }
 
 function isGhReady() {
-  const ver = runGh(['--version'], { stdio: 'ignore' });
-  if (ver.error || ver.status !== 0) return false;
+  // gh auth status 同时覆盖“未安装”与“未登录”，无需额外的 gh --version 子进程。
   const auth = runGh(['auth', 'status'], { stdio: 'ignore' });
   return !auth.error && auth.status === 0;
 }
@@ -268,7 +267,9 @@ async function main() {
     fs.writeFileSync(workflowPath, yaml, { encoding: 'utf8' });
     console.log(`已生成自包含双向同步工作流：${workflowPath}`);
 
-    const ghReady = isGhReady();
+    // 只有传了 --token 或处于交互终端时才可能用到 gh；否则跳过探测，
+    // 避免白白执行一次会访问 GitHub 的 `gh auth status`。
+    const ghReady = (Boolean(opts.token) || isInteractive) ? isGhReady() : false;
     let secretConfigured = false;
 
     if (opts.token) {

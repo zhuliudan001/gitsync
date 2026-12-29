@@ -44,11 +44,11 @@
 - 临时 `GIT_ASKPASS` 脚本与临时 bare 工作目录 SHALL 通过 `trap` 在脚本退出（含异常退出）时可靠清理。
 - JSON 解析与请求体构造统一使用 `node -e`（解析 JSON、生成 `JSON.stringify` 转义后的请求体），不依赖 `jq` 或 Python。
 - 在临时 bare 仓库中将两端引用拉取到隔离命名空间避免相互覆盖：
-  - GitHub（remote 名如 `gh`）：`+refs/heads/*:refs/remotes/gh/heads/*` 与 `+refs/tags/*:refs/remotes/gh/tags/*`
+  - GitHub（remote 名如 `gh`）：`+refs/heads/*:refs/remotes/gh/heads/*` 与 `+refs/tags/*:refs/remotes/gh/tags/*`，并**与状态快照合并到同一次 fetch**（用 `${STATE_REF}` 的命名空间通配符如 `+refs/gitsync/*:refs/gitsync/*`；因通配符无匹配时不报错，首次运行远端尚无快照也不会导致整次 fetch 失败），避免每轮多一次网络往返。
   - Gitee（remote 名如 `gitee`）：`+refs/heads/*:refs/remotes/gitee/heads/*` 与 `+refs/tags/*:refs/remotes/gitee/tags/*`
   - 读取分支与标签标识时使用 `git rev-parse <ref>` 的完整对象 OID（标签保留 annotated tag 对象本身而不解包为 commit，确保推送后两端标签对象 SHA 完全一致、不会反复触发同步）。
   - 推送时使用 `<oid>:refs/heads/<branch>` 或 `<oid>:refs/tags/<tag>`（均为非强制 fast-forward 推送）。
-- 网络类失败（非 `non-fast-forward` 拒绝）的 fetch/push 最多重试 3 次（递增间隔如 3s、6s）；推送时若遇 `non-fast-forward`（说明同步期间对端又有新提交）SHALL NOT 强推或盲目重试，记录提示并跳过该引用留待下一轮收敛，不影响其他引用处理；认证失败、仓库不存在或保护分支拒绝推送则记入失败并在最后以非零码退出并输出排查建议。
+- 网络类失败（非 `non-fast-forward` 拒绝）的 fetch/push 最多重试 3 次（递增间隔如 3s、6s）；认证失败、权限不足、保护分支拒绝、仓库不存在等确定性失败重试也不会成功，SHALL 直接判为硬失败不再重试（避免每个引用空等 3+6 秒）；推送时若遇 `non-fast-forward`（说明同步期间对端又有新提交）SHALL NOT 强推或盲目重试，记录提示并跳过该引用留待下一轮收敛，不影响其他引用处理；认证失败、仓库不存在或保护分支拒绝推送则记入失败并在最后以非零码退出并输出排查建议。
 
 双向分支同步算法（核心规则，必须严格按此实现）：
 1. 读取 GitHub 远端 `STATE_REF`（fetch 到本地如 `refs/gitsync/prev-state`），解析纯文本快照 `state` 文件，每行格式为 `<branch|tag> <name> <prevGH:0|1> <prevG:0|1>`；若 `STATE_REF` 不存在或条目缺失，默认 `prevGH=0, prevG=0`（因此首次运行时所有单边现存分支/标签相对 `(0,0)` 都是“从无到有”，自动双向补齐）。
@@ -59,12 +59,13 @@
      - `shaG` 是 `shaGH` 的祖先（GitHub 领先）：将 `shaGH` 非强制推送到 Gitee `refs/heads/<name>`。
      - 互不为祖先（分叉）：先检查 `git merge-base <shaGH> <shaG>` 是否存在共同祖先（无共同祖先直接判为冲突，不强行合并无关历史）；有共同祖先则执行 `git merge-tree --write-tree <shaGH> <shaG>`：
        - 退出码为 0：取 stdout 第一行 tree OID，通过 `git commit-tree` 创建双父合并提交（父提交依次为 `<shaGH>`、`<shaG>`，message 如 `Merge branch '<name>' between GitHub and Gitee`，author/committer 固定为 `gitsync-bot`），再将该合并提交**分别非强制推送到 GitHub 和 Gitee**（因父提交包含两端当前最新 OID，正常情况下对两端均为快进）。
-       - 退出码非 0（有代码冲突或无法自动合并）：**不向任何一端推送该分支**，将该分支加入本轮冲突列表。
+       - 退出码为 129（`merge-tree` 用法错误，典型原因是 Git < 2.38 不支持 `--write-tree`）：视为环境硬失败，记录错误信息并最终以非零码退出（SHALL 按退出码判定而非匹配 `usage:` 文本，避免 Git 输出本地化导致误判成内容冲突）。
+       - 其余非 0 退出码（有代码冲突或无法自动合并）：**不向任何一端推送该分支**，将该分支加入本轮冲突列表。
    - `in=(1,0)`（仅 GitHub 有）：仅当 `prevGH=0`（GitHub 侧本次为“从无到有”新增）时将 `shaGH` 非强制推送到 Gitee；若 `prevGH=1`（GitHub 本来就有，只是 Gitee 侧刚删除了它）则**保持不动，绝不推回 Gitee**。
    - `in=(0,1)`（仅 Gitee 有）：仅当 `prevG=0`（Gitee 侧本次为“从无到有”新增）时将 `shaG` 非强制推送到 GitHub；若 `prevG=1`（GitHub 侧刚删除）则**保持不动，绝不推回 GitHub**。
    - `in=(0,0)`：两端均无，不写入新快照。
 3. 遍历两端标签并集，删除/新增的存在状态判断规则与分支**完全一致**（同样只在“从无到有”时复制到对端、不传播删除不复活）；区别仅在于 `in=(1,1)` 且两端标签对象 OID 不同时：**绝不覆盖已有标签**，将该标签及两端 OID 记入冲突列表。
-4. 写入新快照：本轮处理结束后，记录各引用在**本轮同步完成后预期的物理存在状态**（对 `(1,1)` 或未发生推送的条目记录当前实际 `(inGH, inG)`；对成功推送过去的条目将目标端标记为 1；至少一端为 1 的条目才写入），用 `git hash-object -w`、`git mktree`、`git commit-tree`（若旧 state commit 存在则以其为 parent）生成快照提交，非强制推送到 GitHub `${STATE_REF}`。向 `refs/gitsync/*` 推送不属于 `refs/heads/*` 或 `refs/tags/*`，不会触发 `push` 分支/标签工作流。
+4. 写入新快照：本轮处理结束后，记录各引用在**本轮同步完成后预期的物理存在状态**（对 `(1,1)` 或未发生推送的条目记录当前实际 `(inGH, inG)`；对成功推送过去的条目将目标端标记为 1；至少一端为 1 的条目才写入）。若“从无到有”复制到对端的推送**未成功**（延迟或硬失败），该引用 SHALL 沿用上一轮快照状态（首次出现即仍为 `(0,0)`，不写入），以便下一轮继续按“从无到有”重试；绝不能记为 `(1,0)`/`(0,1)`——那会被下一轮误判为“对端已删除”从而永久不再同步。快照用 `git hash-object -w`、`git mktree`、`git commit-tree`（若旧 state commit 存在则以其为 parent）生成快照提交，非强制推送到 GitHub `${STATE_REF}`。向 `refs/gitsync/*` 推送不属于 `refs/heads/*` 或 `refs/tags/*`，不会触发 `push` 分支/标签工作流。
 
 冲突告警与自动恢复闭环：
 - 每轮结束后汇总分支冲突列表与标签不一致列表：
@@ -95,6 +96,10 @@ Gitee 默认分支对齐（尽力而为）：推送完成后，解析 GitHub 默
 #### Scenario: 同名标签指向不同提交不强推
 - **WHEN** 两端存在同名标签但指向不同对象
 - **THEN** 不强制覆盖任何一端标签，将其记入冲突 Issue 告警列表
+
+#### Scenario: 推送失败不污染状态，恢复后下一轮自动补齐
+- **WHEN** GitHub 新增分支 `main`（快照中从未出现），首次复制到 Gitee 的推送被远端拒绝（如保护分支/权限拦截），随后解除拦截再次运行同步
+- **THEN** 首轮记入硬失败并以非零码退出，但该分支 SHALL NOT 在本轮快照中留下“Gitee 已删除”的记录（沿用上一轮状态，首次出现即不写入）；下一轮仍按“从无到有”重新推送，解除拦截后成功同步到 Gitee、两端 SHA 一致
 
 #### Scenario: 凭证缺失、建仓越界与保护分支拒绝
 - **WHEN** `GITEE_TOKEN` 为空，或 `CREATE_IF_MISSING=true` 时目标属主非令牌本人且仓库不存在，或 GitHub 保护分支拒绝 `GITHUB_TOKEN` 直接 push

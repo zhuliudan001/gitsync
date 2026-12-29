@@ -341,6 +341,37 @@ describe('scripts/sync.sh 离线端到端测试', { concurrency: 4 }, () => {
     assert.ok((r2.stderr + r2.stdout).includes('自动建仓仅支持个人账号'));
     assert.ok(!ctx2.server.state.calls.some((c) => c.method === 'POST' && c.pathname === '/api/v5/user/repos'), 'must not POST create for non-personal owner');
     assert.equal(revParse(ctx2.giteeBare, 'refs/heads/main'), mainBefore, 'no push performed after precheck failure');
+
+    const ctx3 = await setup(t);
+    ctx3.server.state.repos.clear();
+    ctx3.server.state.failCreateRepo = true;
+    const r3 = await ctx3.runSync({ CREATE_IF_MISSING: 'true', GITEE_REPO: 'brand-new', GITEE_OWNER: '' });
+    assert.equal(r3.code, 1);
+    assert.ok(r3.stderr.includes('自动创建 Gitee 仓库'), r3.stderr);
+    assert.ok(r3.stderr.includes('create failed simulated'), `API 错误信息应被透出（sanitize_into），实际：${r3.stderr}`);
+    assertNoTokenLeak(r3);
+  });
+
+  test('新增引用推送失败不污染快照状态，解除拦截后下一轮自动补齐', async (t) => {
+    const { ghBare, giteeBare, ghWork, runSync } = await setup(t);
+    const mainSha = commitAndPush(ghWork, 'blocked.txt', 'x\n', 'main', 'main');
+
+    const hookDir = path.join(giteeBare, 'hooks');
+    fs.mkdirSync(hookDir, { recursive: true });
+    const hookPath = path.join(hookDir, 'pre-receive');
+    fs.writeFileSync(hookPath, '#!/bin/sh\necho "protected branch hook declined" >&2\nexit 1\n', 'utf8');
+    fs.chmodSync(hookPath, 0o755);
+
+    const r1 = await runSync();
+    assert.equal(r1.code, 1, `被拒绝的新增推送必须以非零码退出：\n${r1.stdout}\n${r1.stderr}`);
+    assert.equal(revParse(giteeBare, 'refs/heads/main'), null, 'push blocked, Gitee must not have the branch');
+    const snap1 = revParse(ghBare, 'refs/gitsync/state') ? git(ghBare, ['show', 'refs/gitsync/state:state']) : '';
+    assert.ok(!snap1.includes('branch main 1 0'), `未成功的推送不得记成 (1,0)，否则下轮误判为“对端已删除”：\n${snap1}`);
+
+    fs.rmSync(hookPath);
+    const r2 = await runSync();
+    assert.equal(r2.code, 0, `解除拦截后应重试成功：\n${r2.stdout}\n${r2.stderr}`);
+    assert.equal(revParse(giteeBare, 'refs/heads/main'), mainSha, 'branch must be synced once the push is allowed again');
   });
 
   test('异常与容错：缺 GITEE_TOKEN 立即失败；默认分支 PATCH 失败仅告警；令牌无效不泄露令牌', async (t) => {

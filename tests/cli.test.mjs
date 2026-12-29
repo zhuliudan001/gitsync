@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { CLI_PATH, SYNC_SCRIPT_PATH, makeTempDir, removeDir, run } from './helpers.mjs';
+import { CLI_PATH, PROJECT_ROOT, SYNC_SCRIPT_PATH, makeTempDir, removeDir, run } from './helpers.mjs';
 
 function makeGitDir(t) {
   const dir = makeTempDir('gitsync-cli-test-');
@@ -71,6 +71,17 @@ test('--help 正常退出并输出使用说明', () => {
   assert.equal(r.code, 0);
   assert.ok(r.stdout.includes('init'));
   assert.ok(r.stdout.includes('GITEE_TOKEN'));
+});
+
+test('仓库自带 gitsync.yml 的内联脚本与 scripts/sync.sh 保持一致（防漂移）', () => {
+  const wfPath = path.join(PROJECT_ROOT, '.github', 'workflows', 'gitsync.yml');
+  const yaml = fs.readFileSync(wfPath, 'utf8');
+  const scriptOriginal = fs.readFileSync(SYNC_SCRIPT_PATH, 'utf8').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+  assert.equal(
+    extractInlineScript(yaml),
+    scriptOriginal,
+    '修改 scripts/sync.sh 后请重新生成 .github/workflows/gitsync.yml（node bin/gitsync.mjs init --dir . --force ...）',
+  );
 });
 
 test('非 Git 目录拒绝执行且退出码非零，不创建任何文件', (t) => {

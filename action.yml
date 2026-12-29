@@ -1,0 +1,35 @@
+name: 'GitSync: GitHub <-> Gitee Bidirectional Sync'
+description: 'Bidirectional sync of branches and tags between GitHub and Gitee without losing commits.'
+author: 'gitsync'
+inputs:
+  gitee-token:
+    description: 'Gitee personal access token with projects scope.'
+    required: true
+  gitee-owner:
+    description: 'Gitee user or organization namespace. Defaults to the token owner login.'
+    required: false
+    default: ''
+  gitee-repo:
+    description: 'Gitee repository name. Defaults to the GitHub repository name.'
+    required: false
+    default: ''
+  create-if-missing:
+    description: 'Create missing personal Gitee repository automatically when set to true.'
+    required: false
+    default: 'false'
+runs:
+  using: 'composite'
+  steps:
+    - name: Sync branches and tags bidirectionally
+      shell: bash
+      env:
+        GITEE_TOKEN: ${{ inputs.gitee-token }}
+        GITEE_OWNER: ${{ inputs.gitee-owner }}
+        GITEE_REPO: ${{ inputs.gitee-repo }}
+        CREATE_IF_MISSING: ${{ inputs.create-if-missing }}
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/sync.sh"
+branding:
+  icon: 'git-branch'
+  color: 'blue'

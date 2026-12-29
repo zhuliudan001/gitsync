@@ -1,0 +1,570 @@
+#!/usr/bin/env bash
+# GitHub <-> Gitee bidirectional sync.
+# Never enable set -x: tokens must never appear in command arguments, git config, or logs.
+set -uo pipefail
+
+GITEE_TOKEN="${GITEE_TOKEN:-}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+SOURCE_TOKEN="${SOURCE_TOKEN:-$GITHUB_TOKEN}"
+GITEE_BASE_URL="${GITEE_BASE_URL:-https://gitee.com}"
+GITEE_BASE_URL="${GITEE_BASE_URL%/}"
+GITHUB_API_URL="${GITHUB_API_URL:-https://api.github.com}"
+GITHUB_API_URL="${GITHUB_API_URL%/}"
+GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}"
+SOURCE_URL="${SOURCE_URL:-}"
+STATE_REF="${STATE_REF:-refs/gitsync/state}"
+CREATE_IF_MISSING="${CREATE_IF_MISSING:-false}"
+GITEE_OWNER="${GITEE_OWNER:-}"
+GITEE_REPO="${GITEE_REPO:-}"
+GITEE_AUTH_USER="${GITEE_AUTH_USER:-}"
+CONFLICT_ISSUE_TITLE="[GitSync] 同步冲突待处理"
+
+if [ -z "$GITEE_TOKEN" ]; then
+  echo "错误：必须设置 GITEE_TOKEN（Gitee 私人令牌，需 projects 权限）。" >&2
+  exit 1
+fi
+
+if [ -z "$SOURCE_URL" ]; then
+  if [ -z "$GITHUB_REPOSITORY" ]; then
+    echo "错误：必须设置 GITHUB_REPOSITORY 或 SOURCE_URL 以确定 GitHub 源仓库。" >&2
+    exit 1
+  fi
+  SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+fi
+
+if [ -z "$GITEE_REPO" ] && [ -n "$GITHUB_REPOSITORY" ]; then
+  GITEE_REPO="${GITHUB_REPOSITORY#*/}"
+fi
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gitsync.XXXXXX")"
+if [ -z "$TMP_ROOT" ] || [ ! -d "$TMP_ROOT" ]; then
+  echo "错误：无法创建临时目录。" >&2
+  exit 1
+fi
+chmod 700 "$TMP_ROOT" 2>/dev/null || true
+trap 'rm -rf "$TMP_ROOT"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ASKPASS="$TMP_ROOT/askpass.sh"
+cat > "$ASKPASS" <<'EOF'
+#!/usr/bin/env bash
+case "${1-}" in
+  *Username*|*username*) printf '%s' "${AUTH_USER:-}" ;;
+  *) printf '%s' "${AUTH_PASS:-}" ;;
+esac
+EOF
+chmod 700 "$ASKPASS"
+
+export GIT_TERMINAL_PROMPT=0
+export GCM_INTERACTIVE=Never
+
+sanitize() {
+  local s="$1"
+  if [ -n "${GITEE_TOKEN:-}" ]; then s="${s//"$GITEE_TOKEN"/***}"; fi
+  if [ -n "${SOURCE_TOKEN:-}" ]; then s="${s//"$SOURCE_TOKEN"/***}"; fi
+  if [ -n "${GITHUB_TOKEN:-}" ]; then s="${s//"$GITHUB_TOKEN"/***}"; fi
+  printf '%s' "$s"
+}
+
+with_auth() {
+  local target="$1"
+  shift
+  if [ "$target" = "gh" ]; then
+    AUTH_USER="x-access-token" AUTH_PASS="$SOURCE_TOKEN" GIT_ASKPASS="$ASKPASS" \
+      git -c credential.helper= "$@"
+  else
+    AUTH_USER="$GITEE_AUTH_USER" AUTH_PASS="$GITEE_TOKEN" GIT_ASKPASS="$ASKPASS" \
+      git -c credential.helper= "$@"
+  fi
+}
+
+json_field() {
+  node -e '
+    const fs = require("fs");
+    let obj;
+    try { obj = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(0); }
+    const v = obj && obj[process.env.FIELD_NAME];
+    if (v !== undefined && v !== null) process.stdout.write(String(v));
+  '
+}
+
+RESP_FILE="$TMP_ROOT/response.json"
+CURL_CONF="$TMP_ROOT/curl.conf"
+BODY_FILE="$TMP_ROOT/body.json"
+CURL_ERR_FILE="$TMP_ROOT/curl.err"
+RESP_CODE="000"
+
+curl_run() {
+  local method="$1" url="$2" body="${3-}" kind="$4"
+  local code rc err
+  {
+    printf 'url = "%s"\n' "$url"
+    printf 'request = "%s"\n' "$method"
+  } > "$CURL_CONF"
+  if [ "$kind" = "gitee" ]; then
+    printf 'header = "Content-Type: application/json"\n' >> "$CURL_CONF"
+  else
+    printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" >> "$CURL_CONF"
+    printf 'header = "Accept: application/vnd.github+json"\n' >> "$CURL_CONF"
+    printf 'header = "X-GitHub-Api-Version: 2022-11-28"\n' >> "$CURL_CONF"
+  fi
+  chmod 600 "$CURL_CONF" 2>/dev/null || true
+  if [ -n "$body" ]; then
+    printf '%s' "$body" > "$BODY_FILE"
+    code=$(curl -sS -o "$RESP_FILE" -w "%{http_code}" --config "$CURL_CONF" --data-binary @- < "$BODY_FILE" 2>"$CURL_ERR_FILE")
+    rc=$?
+  else
+    code=$(curl -sS -o "$RESP_FILE" -w "%{http_code}" --config "$CURL_CONF" 2>"$CURL_ERR_FILE")
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    err=$(cat "$CURL_ERR_FILE" 2>/dev/null || true)
+    err=$(sanitize "$err")
+    echo "HTTP 网络请求失败：${err}" >&2
+    RESP_CODE="000"
+    return 1
+  fi
+  RESP_CODE="$code"
+  return 0
+}
+
+gitee_api() {
+  local method="$1" api_path="$2" body="${3-}" sep="?"
+  case "$api_path" in *\?*) sep="&" ;; esac
+  curl_run "$method" "${GITEE_BASE_URL}${api_path}${sep}access_token=${GITEE_TOKEN}" "$body" gitee
+}
+
+# 1. Resolve token login, GITEE_OWNER and GITEE_AUTH_USER
+TOKEN_LOGIN=""
+if [ -z "$GITEE_AUTH_USER" ] || [ -z "$GITEE_OWNER" ] || [ "$CREATE_IF_MISSING" = "true" ]; then
+  if ! gitee_api GET "/api/v5/user"; then
+    echo "错误：访问 Gitee API 获取令牌用户信息失败，请检查网络或 GITEE_BASE_URL。" >&2
+    exit 1
+  fi
+  if [[ ! "$RESP_CODE" =~ ^2 ]]; then
+    api_msg=$(FIELD_NAME="message" json_field < "$RESP_FILE" 2>/dev/null || true)
+    api_msg=$(sanitize "$api_msg")
+    echo "错误：Gitee 令牌校验失败（HTTP ${RESP_CODE}）${api_msg:+：$api_msg}。请确认令牌有效且已勾选 projects 权限。" >&2
+    exit 1
+  fi
+  TOKEN_LOGIN=$(FIELD_NAME="login" json_field < "$RESP_FILE" 2>/dev/null || true)
+  if [ -z "$TOKEN_LOGIN" ]; then
+    echo "错误：无法从 Gitee /user 响应中解析 login。" >&2
+    exit 1
+  fi
+  if [ -z "$GITEE_AUTH_USER" ]; then GITEE_AUTH_USER="$TOKEN_LOGIN"; fi
+  if [ -z "$GITEE_OWNER" ]; then GITEE_OWNER="$TOKEN_LOGIN"; fi
+fi
+
+if [ -z "$GITEE_REPO" ] && [ -z "${TARGET_URL:-}" ]; then
+  echo "错误：无法确定 GITEE_REPO（未提供 GITEE_REPO 或 GITHUB_REPOSITORY）。" >&2
+  exit 1
+fi
+
+if [ -z "${TARGET_URL:-}" ]; then
+  TARGET_URL="${GITEE_BASE_URL}/${GITEE_OWNER}/${GITEE_REPO}.git"
+fi
+
+# 2. Optionally create missing Gitee repository
+if [ "$CREATE_IF_MISSING" = "true" ]; then
+  if ! gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"; then
+    echo "错误：查询 Gitee 目标仓库失败。" >&2
+    exit 1
+  fi
+  if [ "$RESP_CODE" = "404" ]; then
+    if [ -z "$TOKEN_LOGIN" ] || [ "$GITEE_OWNER" != "$TOKEN_LOGIN" ]; then
+      echo "错误：目标仓库 ${GITEE_OWNER}/${GITEE_REPO} 不存在，且属主不是令牌本人（${TOKEN_LOGIN:-未知}）。自动建仓仅支持个人账号，请先手动在 Gitee 创建该仓库或改用个人命名空间。" >&2
+      exit 1
+    fi
+    repo_body=$(REPO_NAME="$GITEE_REPO" node -e 'process.stdout.write(JSON.stringify({name: process.env.REPO_NAME, auto_init: false}))')
+    if ! gitee_api POST "/api/v5/user/repos" "$repo_body" || [[ ! "$RESP_CODE" =~ ^2 ]]; then
+      api_msg=$(FIELD_NAME="message" json_field < "$RESP_FILE" 2>/dev/null || true)
+      api_msg=$(sanitize "$api_msg")
+      echo "错误：自动创建 Gitee 仓库 ${GITEE_OWNER}/${GITEE_REPO} 失败（HTTP ${RESP_CODE}）${api_msg:+：$api_msg}。" >&2
+      exit 1
+    fi
+    echo "已自动创建 Gitee 仓库：${GITEE_OWNER}/${GITEE_REPO}"
+  elif [[ ! "$RESP_CODE" =~ ^2 ]]; then
+    echo "错误：检查 Gitee 仓库 ${GITEE_OWNER}/${GITEE_REPO} 时返回 HTTP ${RESP_CODE}。" >&2
+    exit 1
+  fi
+fi
+
+# 3. Prepare temporary bare repo and fetch refs into isolated namespaces
+REPO_DIR="$TMP_ROOT/work.git"
+if ! git init --bare "$REPO_DIR" >/dev/null 2>&1; then
+  echo "错误：初始化临时 bare 仓库失败。" >&2
+  exit 1
+fi
+git -C "$REPO_DIR" remote add gh "$SOURCE_URL"
+git -C "$REPO_DIR" remote add gitee "$TARGET_URL"
+
+export GIT_AUTHOR_NAME="gitsync-bot"
+export GIT_AUTHOR_EMAIL="gitsync-bot@users.noreply.github.com"
+export GIT_COMMITTER_NAME="gitsync-bot"
+export GIT_COMMITTER_EMAIL="gitsync-bot@users.noreply.github.com"
+
+fetch_remote() {
+  local remote="$1"
+  shift
+  local attempt out rc
+  for attempt in 1 2 3; do
+    out=$(with_auth "$remote" -C "$REPO_DIR" fetch "$remote" "$@" 2>&1)
+    rc=$?
+    out=$(sanitize "$out")
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 3))
+    fi
+  done
+  echo "错误：从 ${remote} 拉取引用失败：${out}" >&2
+  return 1
+}
+
+fetch_remote gh "+refs/heads/*:refs/remotes/gh/heads/*" "+refs/tags/*:refs/remotes/gh/tags/*" || exit 1
+fetch_remote gitee "+refs/heads/*:refs/remotes/gitee/heads/*" "+refs/tags/*:refs/remotes/gitee/tags/*" || exit 1
+
+with_auth gh -C "$REPO_DIR" fetch gh "+${STATE_REF}:${STATE_REF}" >/dev/null 2>&1 || true
+
+# 4. Load previous state snapshot
+declare -A PREV_STATE=()
+declare -A NEXT_STATE=()
+prev_state_sha=$(git -C "$REPO_DIR" rev-parse --verify -q "$STATE_REF" 2>/dev/null || true)
+prev_snapshot_text=""
+if [ -n "$prev_state_sha" ]; then
+  prev_snapshot_text=$(git -C "$REPO_DIR" show "${prev_state_sha}:state" 2>/dev/null | tr -d '\r' || true)
+fi
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  read -r typ name pgh pg <<< "$line"
+  if [ "$typ" = "branch" ] || [ "$typ" = "tag" ]; then
+    case "${pgh}${pg}" in
+      00|01|10|11) PREV_STATE["${typ}:${name}"]="${pgh}${pg}" ;;
+    esac
+  fi
+done <<< "$prev_snapshot_text"
+
+list_union_refs() {
+  local kind="$1" prefix_gh prefix_g ref
+  if [ "$kind" = "branch" ]; then
+    prefix_gh="refs/remotes/gh/heads/"
+    prefix_g="refs/remotes/gitee/heads/"
+  else
+    prefix_gh="refs/remotes/gh/tags/"
+    prefix_g="refs/remotes/gitee/tags/"
+  fi
+  {
+    git -C "$REPO_DIR" for-each-ref --format='%(refname)' "$prefix_gh"
+    git -C "$REPO_DIR" for-each-ref --format='%(refname)' "$prefix_g"
+  } | while IFS= read -r ref; do
+    case "$ref" in
+      "${prefix_gh}"*) printf '%s\n' "${ref#"$prefix_gh"}" ;;
+      "${prefix_g}"*) printf '%s\n' "${ref#"$prefix_g"}" ;;
+    esac
+  done | sort -u
+}
+
+get_remote_oid() {
+  local ref="$1"
+  git -C "$REPO_DIR" rev-parse --verify -q "$ref" 2>/dev/null || true
+}
+
+# push_ref <remote> <oid> <dst_ref> <label> -> 0 ok, 2 deferred, 1 hard failure
+HARD_FAILED=0
+push_ref() {
+  local remote="$1" oid="$2" dst="$3" label="$4"
+  local attempt out rc
+  for attempt in 1 2 3; do
+    out=$(with_auth "$remote" -C "$REPO_DIR" push "$remote" "${oid}:${dst}" 2>&1)
+    rc=$?
+    out=$(sanitize "$out")
+    if [ "$rc" -eq 0 ]; then
+      echo "已推送 ${label} -> ${remote}"
+      return 0
+    fi
+    if printf '%s' "$out" | grep -Eiq 'non-fast-forward|fetch first|\[rejected\].*(already exists|non-fast-forward)'; then
+      echo "提示：推送 ${label} -> ${remote} 因远端并发更新被拒绝（non-fast-forward），跳过本轮、下轮自动收敛。"
+      return 2
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 3))
+    fi
+  done
+  HARD_FAILED=1
+  echo "错误：推送 ${label} -> ${remote} 失败：${out}" >&2
+  echo "排查建议：1) 检查令牌权限（Gitee 令牌需 projects 权限）；2) 检查目标平台保护分支是否拦截了推送（Gitee 保护分支/GitHub Rulesets 需放行或调整规则）；3) 确认目标仓库存在。" >&2
+  return 1
+}
+
+CONFLICT_BRANCHES=()
+CONFLICT_TAGS=()
+
+# 5. Sync branches
+branches=$(list_union_refs branch)
+while IFS= read -r b; do
+  [ -z "$b" ] && continue
+  sha_gh=$(get_remote_oid "refs/remotes/gh/heads/${b}")
+  sha_g=$(get_remote_oid "refs/remotes/gitee/heads/${b}")
+  in_gh=0; [ -n "$sha_gh" ] && in_gh=1
+  in_g=0; [ -n "$sha_g" ] && in_g=1
+
+  prev_code=${PREV_STATE["branch:${b}"]:-00}
+  prev_gh="${prev_code:0:1}"
+
+  next_code="${in_gh}${in_g}"
+  dst="refs/heads/${b}"
+
+  if [ "$in_gh" = "1" ] && [ "$in_g" = "1" ]; then
+    next_code="11"
+    if [ "$sha_gh" = "$sha_g" ]; then
+      continue
+    fi
+    if git -C "$REPO_DIR" merge-base --is-ancestor "$sha_gh" "$sha_g" >/dev/null 2>&1; then
+      push_ref gh "$sha_g" "$dst" "分支 ${b}（Gitee 快进）" || true
+    elif git -C "$REPO_DIR" merge-base --is-ancestor "$sha_g" "$sha_gh" >/dev/null 2>&1; then
+      push_ref gitee "$sha_gh" "$dst" "分支 ${b}（GitHub 快进）" || true
+    else
+      if ! git -C "$REPO_DIR" merge-base "$sha_gh" "$sha_g" >/dev/null 2>&1; then
+        CONFLICT_BRANCHES+=("${b}（两端历史无共同祖先，未自动合并）")
+        continue
+      fi
+      merge_out=$(git -C "$REPO_DIR" merge-tree --write-tree "$sha_gh" "$sha_g" 2>&1)
+      merge_rc=$?
+      if [ "$merge_rc" -eq 0 ]; then
+        tree_oid=$(printf '%s\n' "$merge_out" | head -n 1 | tr -d '\r')
+        merge_sha=$(printf 'Merge branch %s between GitHub and Gitee\n' "$b" | git -C "$REPO_DIR" commit-tree "$tree_oid" -p "$sha_gh" -p "$sha_g")
+        echo "分支 ${b} 分叉已自动合并（${merge_sha}），推送到两端。"
+        push_ref gh "$merge_sha" "$dst" "合并分支 ${b}" || true
+        push_ref gitee "$merge_sha" "$dst" "合并分支 ${b}" || true
+      elif printf '%s' "$merge_out" | grep -qi 'usage:'; then
+        HARD_FAILED=1
+        merge_out=$(sanitize "$merge_out")
+        echo "错误：执行 git merge-tree 失败：${merge_out}" >&2
+      else
+        CONFLICT_BRANCHES+=("$b")
+      fi
+    fi
+  elif [ "$in_gh" = "1" ] && [ "$in_g" = "0" ]; then
+    if [ "$prev_gh" = "0" ]; then
+      if push_ref gitee "$sha_gh" "$dst" "新增分支 ${b}（GitHub -> Gitee）"; then
+        next_code="11"
+      else
+        next_code="10"
+      fi
+    else
+      echo "分支 ${b} 在 Gitee 已被删除，按“不传播删除”保持 GitHub 单边存在（不回推复活）。"
+      next_code="10"
+    fi
+  elif [ "$in_gh" = "0" ] && [ "$in_g" = "1" ]; then
+    prev_g="${prev_code:1:1}"
+    if [ "$prev_g" = "0" ]; then
+      if push_ref gh "$sha_g" "$dst" "新增分支 ${b}（Gitee -> GitHub）"; then
+        next_code="11"
+      else
+        next_code="01"
+      fi
+    else
+      echo "分支 ${b} 在 GitHub 已被删除，按“不传播删除”保持 Gitee 单边存在（不回推复活）。"
+      next_code="01"
+    fi
+  fi
+  NEXT_STATE["branch:${b}"]="$next_code"
+done <<< "$branches"
+
+# 6. Sync tags
+tags=$(list_union_refs tag)
+while IFS= read -r t; do
+  [ -z "$t" ] && continue
+  sha_gh=$(get_remote_oid "refs/remotes/gh/tags/${t}")
+  sha_g=$(get_remote_oid "refs/remotes/gitee/tags/${t}")
+  in_gh=0; [ -n "$sha_gh" ] && in_gh=1
+  in_g=0; [ -n "$sha_g" ] && in_g=1
+
+  prev_code=${PREV_STATE["tag:${t}"]:-00}
+  prev_gh="${prev_code:0:1}"
+  prev_g="${prev_code:1:1}"
+
+  next_code="${in_gh}${in_g}"
+  dst="refs/tags/${t}"
+
+  if [ "$in_gh" = "1" ] && [ "$in_g" = "1" ]; then
+    next_code="11"
+    if [ "$sha_gh" != "$sha_g" ]; then
+      CONFLICT_TAGS+=("${t}（GitHub: ${sha_gh:0:12}, Gitee: ${sha_g:0:12}）")
+    fi
+  elif [ "$in_gh" = "1" ] && [ "$in_g" = "0" ]; then
+    if [ "$prev_gh" = "0" ]; then
+      if push_ref gitee "$sha_gh" "$dst" "新增标签 ${t}（GitHub -> Gitee）"; then
+        next_code="11"
+      else
+        next_code="10"
+      fi
+    else
+      echo "标签 ${t} 在 Gitee 已被删除，按“不传播删除”保持 GitHub 单边存在（不回推复活）。"
+      next_code="10"
+    fi
+  elif [ "$in_gh" = "0" ] && [ "$in_g" = "1" ]; then
+    if [ "$prev_g" = "0" ]; then
+      if push_ref gh "$sha_g" "$dst" "新增标签 ${t}（Gitee -> GitHub）"; then
+        next_code="11"
+      else
+        next_code="01"
+      fi
+    else
+      echo "标签 ${t} 在 GitHub 已被删除，按“不传播删除”保持 Gitee 单边存在（不回推复活）。"
+      next_code="01"
+    fi
+  fi
+  NEXT_STATE["tag:${t}"]="$next_code"
+done <<< "$tags"
+
+# 7. Persist updated state snapshot to GitHub STATE_REF (only when changed)
+snapshot_text=""
+while IFS= read -r key; do
+  [ -z "$key" ] && continue
+  val="${NEXT_STATE[$key]}"
+  [ "$val" = "00" ] && continue
+  snapshot_text+="${key} ${val}"$'\n'
+done < <(printf '%s\n' "${!NEXT_STATE[@]}" | sort -u)
+
+prev_normalized=$(printf '%s' "$prev_snapshot_text" | sed '/^[[:space:]]*$/d' | sort)
+next_normalized=$(printf '%s' "$snapshot_text" | sed '/^[[:space:]]*$/d' | sort)
+
+if [ "$prev_normalized" != "$next_normalized" ] || [ -z "$prev_state_sha" ]; then
+  blob_sha=$(printf '%s' "$snapshot_text" | git -C "$REPO_DIR" hash-object -w --stdin)
+  tree_sha=$(printf '100644 blob %s\tstate\n' "$blob_sha" | git -C "$REPO_DIR" mktree)
+  if [ -n "$prev_state_sha" ]; then
+    state_commit=$(printf 'chore: update GitSync state snapshot\n' | git -C "$REPO_DIR" commit-tree "$tree_sha" -p "$prev_state_sha")
+  else
+    state_commit=$(printf 'chore: update GitSync state snapshot\n' | git -C "$REPO_DIR" commit-tree "$tree_sha")
+  fi
+  push_ref gh "$state_commit" "$STATE_REF" "同步状态快照" || echo "提示：状态快照本轮未写入远端（不影响业务分支/标签结果，下轮自动重试）。"
+fi
+
+# 8. Align Gitee default branch with GitHub (best-effort, warnings only)
+if [ -n "$GITEE_OWNER" ] && [ -n "$GITEE_REPO" ]; then
+  gh_default=$(with_auth gh -C "$REPO_DIR" ls-remote --symref gh HEAD 2>/dev/null | head -n 1 | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\)[[:space:]].*/\1/p' || true)
+  if [ -n "$gh_default" ]; then
+    if gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}" && [[ "$RESP_CODE" =~ ^2 ]]; then
+      g_default=$(FIELD_NAME="default_branch" json_field < "$RESP_FILE" 2>/dev/null || true)
+      if [ -n "$g_default" ] && [ "$g_default" != "$gh_default" ]; then
+        patch_body=$(DEF_BRANCH="$gh_default" node -e 'process.stdout.write(JSON.stringify({default_branch: process.env.DEF_BRANCH}))')
+        if gitee_api PATCH "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}" "$patch_body" && [[ "$RESP_CODE" =~ ^2 ]]; then
+          echo "已将 Gitee 默认分支由 ${g_default} 对齐为 ${gh_default}。"
+        else
+          echo "警告：对齐 Gitee 默认分支失败（HTTP ${RESP_CODE}），不影响代码同步结果。" >&2
+        fi
+      fi
+    else
+      echo "警告：查询 Gitee 仓库默认分支信息失败，跳过默认分支对齐。" >&2
+    fi
+  fi
+fi
+
+# 9. Conflict Issue lifecycle on GitHub
+list_open_conflict_issues() {
+  if ! curl_run GET "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" "" github; then
+    echo "警告：查询 GitHub Issues 网络失败。" >&2
+    echo ""
+    return 0
+  fi
+  if [[ ! "$RESP_CODE" =~ ^2 ]]; then
+    echo "警告：查询 GitHub Issues 返回 HTTP ${RESP_CODE}。" >&2
+    echo ""
+    return 0
+  fi
+  CONFLICT_ISSUE_TITLE="$CONFLICT_ISSUE_TITLE" node -e '
+    const fs = require("fs");
+    let list = [];
+    try { list = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(0); }
+    if (!Array.isArray(list)) process.exit(0);
+    const nums = list
+      .filter(i => i && i.title === process.env.CONFLICT_ISSUE_TITLE && !i.pull_request)
+      .map(i => String(i.number));
+    process.stdout.write(nums.join(" "));
+  ' < "$RESP_FILE" 2>/dev/null || true
+}
+
+patch_issue() {
+  local number="$1" payload="$2"
+  curl_run PATCH "/repos/${GITHUB_REPOSITORY}/issues/${number}" "$payload" github
+}
+
+if [ -n "$GITHUB_TOKEN" ] && [ -n "$GITHUB_REPOSITORY" ]; then
+  open_issues=$(list_open_conflict_issues)
+  first_issue=${open_issues%% *}
+
+  if [ "${#CONFLICT_BRANCHES[@]}" -gt 0 ] || [ "${#CONFLICT_TAGS[@]}" -gt 0 ]; then
+    body_text="检测到 GitHub ↔ Gitee 双向同步冲突，本轮未覆盖任何一端的冲突引用。"$'\n\n'
+    if [ "${#CONFLICT_BRANCHES[@]}" -gt 0 ]; then
+      body_text+="### 存在冲突的分支"$'\n'
+      for item in "${CONFLICT_BRANCHES[@]}"; do
+        body_text+="- \`${item}\`"$'\n'
+      done
+      body_text+=$'\n'
+    fi
+    if [ "${#CONFLICT_TAGS[@]}" -gt 0 ]; then
+      body_text+="### 指向不同提交的同名标签（不会自动覆盖）"$'\n'
+      for item in "${CONFLICT_TAGS[@]}"; do
+        body_text+="- \`${item}\`"$'\n'
+      done
+      body_text+=$'\n'
+    fi
+    body_text+="### 如何处理"$'\n'
+    body_text+="1. 在本地拉取 GitHub 与 Gitee 两端分支，手动执行 \`git merge\`（或 rebase）解决冲突。"$'\n'
+    body_text+="2. 将解决后的结果推送到任意一端（同名标签冲突请删除错误标签或改推新标签名，确认后再同步）。"$'\n'
+    body_text+="3. 下一轮同步检测到无冲突后，会自动完成收敛并关闭本 Issue。"$'\n'
+
+    echo "检测到同步冲突："
+    for item in ${CONFLICT_BRANCHES[@]+"${CONFLICT_BRANCHES[@]}"}; do echo "  - 分支冲突: $item"; done
+    for item in ${CONFLICT_TAGS[@]+"${CONFLICT_TAGS[@]}"}; do echo "  - 标签冲突: $item"; done
+
+    payload=$(PAYLOAD_TITLE="$CONFLICT_ISSUE_TITLE" PAYLOAD_BODY="$body_text" node -e 'process.stdout.write(JSON.stringify({title: process.env.PAYLOAD_TITLE, body: process.env.PAYLOAD_BODY}))')
+    if [ -n "$first_issue" ]; then
+      if patch_issue "$first_issue" "$payload" && [[ "$RESP_CODE" =~ ^2 ]]; then
+        echo "已更新 GitHub 冲突 Issue #${first_issue}。"
+      else
+        echo "警告：更新冲突 Issue 失败（HTTP ${RESP_CODE}）。" >&2
+      fi
+      for extra in $open_issues; do
+        if [ "$extra" != "$first_issue" ]; then
+          close_payload='{"state":"closed"}'
+          patch_issue "$extra" "$close_payload" >/dev/null 2>&1 || true
+        fi
+      done
+    else
+      post_payload=$(PAYLOAD_TITLE="$CONFLICT_ISSUE_TITLE" PAYLOAD_BODY="$body_text" node -e 'process.stdout.write(JSON.stringify({title: process.env.PAYLOAD_TITLE, body: process.env.PAYLOAD_BODY}))')
+      if curl_run POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues" "$post_payload" github && [[ "$RESP_CODE" =~ ^2 ]]; then
+        new_num=$(FIELD_NAME="number" json_field < "$RESP_FILE" 2>/dev/null || true)
+        echo "已创建 GitHub 冲突 Issue #${new_num:-?}。"
+      else
+        echo "警告：创建冲突 Issue 失败（HTTP ${RESP_CODE}），冲突清单见上方日志。" >&2
+      fi
+    fi
+  else
+    if [ -n "$open_issues" ]; then
+      close_payload='{"state":"closed"}'
+      for num in $open_issues; do
+        if patch_issue "$num" "$close_payload" && [[ "$RESP_CODE" =~ ^2 ]]; then
+          echo "同步已无冲突，已自动关闭冲突 Issue #${num}。"
+        else
+          echo "警告：自动关闭冲突 Issue #${num} 失败（HTTP ${RESP_CODE}）。" >&2
+        fi
+      done
+    fi
+  fi
+elif [ "${#CONFLICT_BRANCHES[@]}" -gt 0 ] || [ "${#CONFLICT_TAGS[@]}" -gt 0 ]; then
+  echo "警告：未提供 GITHUB_TOKEN，无法创建冲突 Issue。冲突分支数：${#CONFLICT_BRANCHES[@]}，冲突标签数：${#CONFLICT_TAGS[@]}" >&2
+  for item in ${CONFLICT_BRANCHES[@]+"${CONFLICT_BRANCHES[@]}"}; do echo "  - 分支冲突: $item" >&2; done
+  for item in ${CONFLICT_TAGS[@]+"${CONFLICT_TAGS[@]}"}; do echo "  - 标签冲突: $item" >&2; done
+fi
+
+if [ "${#CONFLICT_BRANCHES[@]}" -gt 0 ] || [ "${#CONFLICT_TAGS[@]}" -gt 0 ] || [ "$HARD_FAILED" -ne 0 ]; then
+  exit 1
+fi
+
+echo "双向同步完成，当前无冲突。"
+exit 0

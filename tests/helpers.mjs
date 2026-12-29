@@ -1,0 +1,279 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+
+export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const SYNC_SCRIPT_PATH = path.join(PROJECT_ROOT, 'scripts', 'sync.sh');
+export const CLI_PATH = path.join(PROJECT_ROOT, 'bin', 'gitsync.mjs');
+
+export function findGitBash() {
+  if (process.platform !== 'win32') return 'bash';
+  const execRes = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+  const candidates = [];
+  if (!execRes.error && execRes.status === 0 && execRes.stdout) {
+    const execPath = execRes.stdout.trim();
+    candidates.push(path.resolve(execPath, '../../../bin/bash.exe'));
+  }
+  const whereGit = spawnSync('where', ['git.exe'], { encoding: 'utf8' });
+  if (!whereGit.error && whereGit.status === 0) {
+    const firstGit = whereGit.stdout.split(/\r?\n/)[0].trim();
+    if (firstGit) {
+      candidates.push(path.resolve(path.dirname(firstGit), '../bin/bash.exe'));
+    }
+  }
+  candidates.push('C:\\Program Files\\Git\\bin\\bash.exe');
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  throw new Error(`未找到 Git for Windows 的 Git Bash（已检查：${candidates.join(', ')}）。为避免调用 WSL bash，不会回退到 System32/bash.exe。`);
+}
+
+export function toPosixPath(p) {
+  return String(p).replace(/\\/g, '/');
+}
+
+export function run(cmd, args, options = {}) {
+  const r = spawnSync(cmd, args, {
+    encoding: 'utf8',
+    timeout: 60000,
+    ...options,
+    env: { ...process.env, ...options.env },
+  });
+  return {
+    code: r.status === null ? (r.error ? 1 : -1) : r.status,
+    stdout: r.stdout || '',
+    stderr: r.stderr || '',
+    error: r.error || null,
+  };
+}
+
+export function git(cwd, args, extraEnv = {}) {
+  const r = run('git', [
+    '-c', 'commit.gpgsign=false',
+    '-c', 'tag.gpgsign=false',
+    '-c', 'user.name=Test User',
+    '-c', 'user.email=test@example.com',
+    '-c', 'init.defaultBranch=main',
+    '-C', cwd,
+    ...args,
+  ], { env: extraEnv });
+  if (r.code !== 0) {
+    throw new Error(`git ${args.join(' ')} failed (code=${r.code}):\n${r.stdout}\n${r.stderr}`);
+  }
+  return r.stdout.trim();
+}
+
+export function makeTempDir(prefix = 'gitsync-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+export function removeDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
+export function initBareRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '--bare', '--initial-branch=main', '.']);
+  return dir;
+}
+
+export function cloneRepo(originDir, workDir) {
+  fs.mkdirSync(path.dirname(workDir), { recursive: true });
+  run('git', ['clone', originDir, workDir]).code === 0 || (() => { throw new Error('git clone failed'); })();
+  git(workDir, ['checkout', '-B', 'main']);
+  return workDir;
+}
+
+export function commitAndPush(workDir, fileRel, content, message, branch = 'main', remote = 'origin') {
+  const full = path.join(workDir, fileRel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content, 'utf8');
+  git(workDir, ['add', fileRel]);
+  git(workDir, ['commit', '--allow-empty', '-m', message]);
+  git(workDir, ['push', remote, `HEAD:refs/heads/${branch}`]);
+  return git(workDir, ['rev-parse', 'HEAD']);
+}
+
+export function revParse(dir, ref) {
+  const r = run('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', ref]);
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+export function listRefs(dir, prefix) {
+  const out = git(dir, ['for-each-ref', '--format=%(refname)', prefix]);
+  return out ? out.split(/\r?\n/).filter(Boolean).sort() : [];
+}
+
+export function createAnnotatedTag(workDir, tagName, message, remote = 'origin') {
+  git(workDir, ['tag', '-a', tagName, '-m', message]);
+  git(workDir, ['push', remote, `refs/tags/${tagName}:refs/tags/${tagName}`]);
+  return git(workDir, ['rev-parse', `refs/tags/${tagName}`]);
+}
+
+export async function startMockServer(options = {}) {
+  const state = {
+    giteeLogin: 'alice',
+    validToken: options.giteeToken || 'gitee-secret-token-123',
+    repos: new Map(),
+    issues: [],
+    calls: [],
+    failNextDefaultBranchPatch: false,
+    failCreateRepo: false,
+    nextIssueNumber: 1,
+  };
+
+  // Seed default Gitee repo for alice/<repoName> if specified by caller via state.repos.
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const pathname = u.pathname;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let jsonBody = null;
+    try { jsonBody = rawBody ? JSON.parse(rawBody) : null; } catch { jsonBody = null; }
+
+    state.calls.push({
+      method: req.method,
+      pathname,
+      queryToken: u.searchParams.get('access_token'),
+      authHeader: req.headers.authorization || '',
+      body: jsonBody,
+      rawBody,
+    });
+
+    const send = (status, obj) => {
+      const payload = JSON.stringify(obj);
+      res.writeHead(status, { 'Content-Type': 'application/json;charset=utf-8' });
+      res.end(payload);
+    };
+
+    // Gitee APIs
+    if (pathname === '/api/v5/user' && req.method === 'GET') {
+      const tok = u.searchParams.get('access_token');
+      if (tok !== state.validToken) return send(401, { message: 'Invalid token' });
+      return send(200, { login: state.giteeLogin });
+    }
+    if (pathname === '/api/v5/user/repos' && req.method === 'POST') {
+      const tok = u.searchParams.get('access_token');
+      if (tok !== state.validToken) return send(401, { message: 'Invalid token' });
+      if (state.failCreateRepo) return send(422, { message: 'create failed simulated' });
+      const name = jsonBody && jsonBody.name;
+      if (!name) return send(400, { message: 'name required' });
+      const key = `${state.giteeLogin}/${name}`;
+      const repo = { name, full_name: key, default_branch: 'master', private: false };
+      state.repos.set(key, repo);
+      return send(201, repo);
+    }
+    const repoMatch = pathname.match(/^\/api\/v5\/repos\/([^/]+)\/([^/]+)$/);
+    if (repoMatch) {
+      const key = `${decodeURIComponent(repoMatch[1])}/${decodeURIComponent(repoMatch[2])}`;
+      if (req.method === 'GET') {
+        const repo = state.repos.get(key);
+        return repo ? send(200, repo) : send(404, { message: 'Not Found Project' });
+      }
+      if (req.method === 'PATCH') {
+        if (state.failNextDefaultBranchPatch) {
+          state.failNextDefaultBranchPatch = false;
+          return send(422, { message: 'cannot change default branch simulated' });
+        }
+        const repo = state.repos.get(key);
+        if (!repo) return send(404, { message: 'Not Found Project' });
+        if (jsonBody && jsonBody.default_branch) repo.default_branch = jsonBody.default_branch;
+        return send(200, repo);
+      }
+    }
+
+    // GitHub Issues API
+    const issuesListMatch = pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/issues$/);
+    if (issuesListMatch && req.method === 'GET') {
+      const stateFilter = u.searchParams.get('state') || 'open';
+      return send(200, state.issues.filter((i) => i.state === stateFilter));
+    }
+    if (issuesListMatch && req.method === 'POST') {
+      const issue = {
+        number: state.nextIssueNumber++,
+        title: (jsonBody && jsonBody.title) || '',
+        body: (jsonBody && jsonBody.body) || '',
+        state: 'open',
+      };
+      state.issues.push(issue);
+      return send(201, issue);
+    }
+    const issueItemMatch = pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)$/);
+    if (issueItemMatch && req.method === 'PATCH') {
+      const num = Number(issueItemMatch[3]);
+      const issue = state.issues.find((i) => i.number === num);
+      if (!issue) return send(404, { message: 'Not Found' });
+      if (jsonBody && typeof jsonBody.body === 'string') issue.body = jsonBody.body;
+      if (jsonBody && typeof jsonBody.state === 'string') issue.state = jsonBody.state;
+      return send(200, issue);
+    }
+
+    send(404, { message: `Unhandled mock route: ${req.method} ${pathname}` });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}`;
+  return {
+    url,
+    state,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+export function runSyncScript({ env = {}, tmpDir, timeout = 60000 } = {}) {
+  const bash = findGitBash();
+  const workTmp = tmpDir || makeTempDir('gitsync-script-tmp-');
+  fs.mkdirSync(workTmp, { recursive: true });
+  // Get MSYS-friendly TMPDIR via cygpath from the same Git Bash.
+  let tmpPosix = toPosixPath(workTmp);
+  if (process.platform === 'win32') {
+    const cp = run(bash, ['-c', 'cygpath -u "$1"', '_', workTmp]);
+    if (cp.code === 0 && cp.stdout.trim()) tmpPosix = cp.stdout.trim();
+  }
+  const scriptPosix = toPosixPath(SYNC_SCRIPT_PATH);
+
+  const cleanEnv = {
+    ...process.env,
+    GITEE_TOKEN: '',
+    GITHUB_TOKEN: '',
+    SOURCE_TOKEN: '',
+    GITEE_BASE_URL: '',
+    GITHUB_API_URL: '',
+    GITHUB_REPOSITORY: '',
+    SOURCE_URL: '',
+    TARGET_URL: '',
+    GITEE_OWNER: '',
+    GITEE_REPO: '',
+    GITEE_AUTH_USER: '',
+    CREATE_IF_MISSING: 'false',
+    STATE_REF: 'refs/gitsync/state',
+    ...env,
+  };
+  // Remove empty strings for optional vars so shell defaults apply cleanly.
+  for (const k of Object.keys(cleanEnv)) {
+    if (cleanEnv[k] === '' && [
+      'GITEE_BASE_URL', 'GITHUB_API_URL', 'GITHUB_REPOSITORY', 'SOURCE_URL',
+      'TARGET_URL', 'GITEE_OWNER', 'GITEE_REPO', 'GITEE_AUTH_USER', 'GITHUB_TOKEN', 'SOURCE_TOKEN',
+    ].includes(k)) {
+      delete cleanEnv[k];
+    }
+  }
+
+  const cmd = 'export TMPDIR="$1"; shift; bash "$1"';
+  const r = run(bash, ['-c', cmd, '_', tmpPosix, scriptPosix], {
+    env: cleanEnv,
+    timeout,
+  });
+  const leftovers = fs.existsSync(workTmp) ? fs.readdirSync(workTmp) : [];
+  if (!tmpDir) removeDir(workTmp);
+  return { ...r, leftovers, workTmp };
+}

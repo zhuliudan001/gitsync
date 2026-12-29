@@ -1,0 +1,16 @@
+{
+  "name": "gitsync",
+  "version": "1.0.0",
+  "description": "GitHub <-> Gitee bidirectional sync via GitHub Actions with zero runtime dependencies.",
+  "type": "module",
+  "bin": {
+    "gitsync": "./bin/gitsync.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

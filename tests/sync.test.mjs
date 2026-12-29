@@ -221,7 +221,7 @@ describe('scripts/sync.sh 离线端到端测试', { concurrency: 4 }, () => {
     assert.notEqual(mergeRun.code, 0, 'expected merge conflict in human reproduction');
     fs.writeFileSync(path.join(mergeWork, 'file.txt'), 'resolved combined\n', 'utf8');
     git(mergeWork, ['add', 'file.txt']);
-    git(mergeWork, ['commit', '--no-edit']);
+    git(mergeWork, ['commit', '-m', 'manual resolve merge']);
     git(mergeWork, ['push', 'origin', 'main']);
 
     const r3 = await runSync();

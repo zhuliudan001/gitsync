@@ -59,7 +59,7 @@ export function git(cwd, args, extraEnv = {}) {
     '-c', 'init.defaultBranch=main',
     '-C', cwd,
     ...args,
-  ], { env: extraEnv });
+  ], { env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(os.tmpdir(), 'gitsync-empty-nonexistent-gitconfig'), ...extraEnv } });
   if (r.code !== 0) {
     throw new Error(`git ${args.join(' ')} failed (code=${r.code}):\n${r.stdout}\n${r.stderr}`);
   }

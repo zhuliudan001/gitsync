@@ -217,11 +217,18 @@ describe('scripts/sync.sh 离线端到端测试', { concurrency: 4 }, () => {
     const mergeWork = cloneRepo(ghBare, path.join(root, 'human-merge'));
     git(mergeWork, ['remote', 'add', 'gitee-remote', giteeBare]);
     git(mergeWork, ['fetch', 'gitee-remote', 'main']);
-    const mergeRun = run('git', ['-C', mergeWork, 'merge', 'gitee-remote/main', '-m', 'manual resolve merge']);
+    const mergeRun = run('git', [
+      '-c', 'user.name=Test User', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false',
+      '-C', mergeWork, 'merge', 'gitee-remote/main', '-m', 'manual resolve merge',
+    ]);
     assert.notEqual(mergeRun.code, 0, 'expected merge conflict in human reproduction');
+    assert.match(mergeRun.stdout + mergeRun.stderr, /CONFLICT/i, 'merge must fail due to a real conflict, not env errors');
+    assert.ok(fs.existsSync(path.join(mergeWork, '.git', 'MERGE_HEAD')), 'MERGE_HEAD must exist before resolving');
     fs.writeFileSync(path.join(mergeWork, 'file.txt'), 'resolved combined\n', 'utf8');
     git(mergeWork, ['add', 'file.txt']);
     git(mergeWork, ['commit', '-m', 'manual resolve merge']);
+    const parents = git(mergeWork, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(/\s+/);
+    assert.equal(parents.length, 3, 'human resolution commit must have two parents');
     git(mergeWork, ['push', 'origin', 'main']);
 
     const r3 = await runSync();

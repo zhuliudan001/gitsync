@@ -484,7 +484,8 @@ if [ -n "$GITEE_OWNER" ] && [ -n "$GITEE_REPO" ]; then
     if gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}" && [[ "$RESP_CODE" =~ ^2 ]]; then
       g_default=$(FIELD_NAME="default_branch" json_field < "$RESP_FILE" 2>/dev/null || true)
       if [ -n "$g_default" ] && [ "$g_default" != "$gh_default" ]; then
-        patch_body=$(DEF_BRANCH="$gh_default" node -e 'process.stdout.write(JSON.stringify({default_branch: process.env.DEF_BRANCH}))')
+        # Gitee 要求 PATCH body 中 name 必填，缺省会返回 400 {"messages":["name is missing"]}。
+        patch_body=$(REPO_NAME="$GITEE_REPO" DEF_BRANCH="$gh_default" node -e 'process.stdout.write(JSON.stringify({name: process.env.REPO_NAME, default_branch: process.env.DEF_BRANCH}))')
         if gitee_api PATCH "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}" "$patch_body" && [[ "$RESP_CODE" =~ ^2 ]]; then
           echo "已将 Gitee 默认分支由 ${g_default} 对齐为 ${gh_default}。"
         else

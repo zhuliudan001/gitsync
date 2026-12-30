@@ -193,7 +193,9 @@ export async function startMockServer(options = {}) {
         }
         const repo = state.repos.get(key);
         if (!repo) return send(404, { message: 'Not Found Project' });
-        if (jsonBody && jsonBody.default_branch) repo.default_branch = jsonBody.default_branch;
+        // 与真实 Gitee 对齐：PATCH 仓库时 name 必填，缺失返回 400 name is missing。
+        if (!jsonBody || !jsonBody.name) return send(400, { messages: ['name is missing'] });
+        if (jsonBody.default_branch) repo.default_branch = jsonBody.default_branch;
         return send(200, repo);
       }
     }

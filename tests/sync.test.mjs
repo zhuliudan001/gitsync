@@ -117,6 +117,9 @@ describe('scripts/sync.sh 离线端到端测试', { concurrency: 4 }, () => {
     assert.equal(revParse(giteeBare, 'refs/gitsync/state'), null, 'state snapshot must not be pushed to Gitee');
 
     assert.equal(ctx.server.state.repos.get('alice/demo').default_branch, 'main', 'Gitee default branch aligned to main');
+    const patchCall = ctx.server.state.calls.find((c) => c.method === 'PATCH' && c.pathname === '/api/v5/repos/alice/demo');
+    assert.ok(patchCall, 'expected a PATCH call to align the default branch');
+    assert.equal(patchCall.body && patchCall.body.name, 'demo', 'PATCH body must carry the repo name: Gitee rejects it with 400 "name is missing" otherwise');
   });
 
   test('双向快进与空闲幂等（第二次运行不产生任何 push 或新快照提交）', async (t) => {

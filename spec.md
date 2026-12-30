@@ -75,7 +75,7 @@
     - 存在冲突时脚本最终以退出码 `1` 结束（触发 GitHub Actions 失败标红与邮件通知），但不影响本轮其他无冲突引用已完成同步的结果。
   - **无冲突**：若查询到上述标题的 open issue 则自动 `PATCH` 为 `{"state":"closed"}` 关闭；脚本正常以退出码 `0` 结束。
 
-Gitee 默认分支对齐（尽力而为）：推送完成后，解析 GitHub 默认分支（`git ls-remote --symref` 解析 `HEAD`），若 Gitee 仓库 `default_branch` 与之不同，尝试 `PATCH ${GITEE_BASE_URL}/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}` 对齐；失败仅输出警告，不影响任务退出状态。
+Gitee 默认分支对齐（尽力而为）：推送完成后，解析 GitHub 默认分支（`git ls-remote --symref` 解析 `HEAD`），若 Gitee 仓库 `default_branch` 与之不同，尝试 `PATCH ${GITEE_BASE_URL}/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}` 对齐；请求体 SHALL 同时包含 `name`（仓库名）与 `default_branch`——Gitee 要求 `name` 必填，缺失会返回 `400 {"messages":["name is missing"]}`（本地 Mock 服务亦须校验该必填字段，避免测试掩盖该回归）；失败仅输出警告，不影响任务退出状态。
 
 #### Scenario: 首次双向补齐与单边提交收敛
 - **WHEN** 首次运行（无快照），GitHub 有分支 `main` 与 `gh-only`，Gitee 已有分支 `gitee-only` 和标签 `v-gitee`；随后 Gitee 的 `main` 推送了新提交并运行同步

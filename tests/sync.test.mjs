@@ -15,6 +15,12 @@ import {
   run,
   createAnnotatedTag,
   runSyncScript,
+  installGlobalHooks,
+  pushCounterHookBody,
+  readPushCalls,
+  installReceiveLog,
+  installPreReceiveScript,
+  toPosixPath,
 } from './helpers.mjs';
 
 const TEST_TOKEN = 'gitee-secret-token-123';
@@ -413,5 +419,284 @@ describe('scripts/sync.sh 离线端到端测试', { concurrency: 4 }, () => {
     assert.ok((res.stdout + res.stderr).includes('保护分支'), 'should print troubleshooting hint mentioning protected branches');
     assert.equal(res.leftovers.length, 0, 'temporary files cleaned even on hard failure');
     assertNoTokenLeak(res);
+  });
+
+  test('多引用合批：同一 remote 的多分支/标签只发一次批量推送（首轮 push 调用 ≤2）', async (t) => {
+    const ctx = await setup(t);
+    const { ghBare, giteeBare, ghWork, runSync, root } = ctx;
+
+    const pushLog = path.join(root, 'push-calls.log');
+    const hooks = installGlobalHooks(root, { 'pre-push': pushCounterHookBody(pushLog) });
+    const receive = installReceiveLog(giteeBare, path.join(root, 'gitee-receive.log'));
+
+    const mainSha = commitAndPush(ghWork, 'm.txt', 'm\n', 'main', 'main');
+    const branchShas = {};
+    for (const name of ['f1', 'f2', 'f3', 'f4']) {
+      git(ghWork, ['checkout', '-q', '-B', name, 'main']);
+      branchShas[name] = commitAndPush(ghWork, `${name}.txt`, `${name}\n`, name, name);
+    }
+    git(ghWork, ['checkout', '-q', 'main']);
+    const tagSha = createAnnotatedTag(ghWork, 'tag-a', 'annotated a');
+    git(ghWork, ['tag', 'tag-b']);
+    git(ghWork, ['push', 'origin', 'refs/tags/tag-b']);
+
+    const res = await runSync({ GIT_CONFIG_GLOBAL: hooks.configPath });
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+
+    // 7 条业务引用合并为 1 次 gitee 推送；状态快照单独 1 次 gh 推送。
+    const calls = readPushCalls(pushLog);
+    assert.equal(calls.filter((c) => c === 'gitee').length, 1, `gitee 业务引用应合并为 1 次推送，实际：${JSON.stringify(calls)}`);
+    assert.equal(calls.filter((c) => c === 'gh').length, 1, `gh 侧仅状态快照 1 次推送，实际：${JSON.stringify(calls)}`);
+    assert.ok(calls.length <= 2, `首轮多分支 push 调用总数应 ≤2，实际：${JSON.stringify(calls)}`);
+
+    // 服务端确实只收到一次批量推送，且一次包含全部 7 条 refspec。
+    const batches = receive.batches();
+    assert.equal(batches.length, 1, `服务端应只收到 1 次推送，实际：${JSON.stringify(batches)}`);
+    assert.deepEqual([...batches[0]].sort(), [
+      'refs/heads/f1', 'refs/heads/f2', 'refs/heads/f3', 'refs/heads/f4', 'refs/heads/main',
+      'refs/tags/tag-a', 'refs/tags/tag-b',
+    ]);
+
+    assert.equal(revParse(giteeBare, 'refs/heads/main'), mainSha);
+    for (const [name, sha] of Object.entries(branchShas)) {
+      assert.equal(revParse(giteeBare, `refs/heads/${name}`), sha);
+    }
+    assert.equal(revParse(giteeBare, 'refs/tags/tag-a'), tagSha);
+    assert.ok(revParse(giteeBare, 'refs/tags/tag-b'));
+  });
+
+  test('批量部分成功：一个引用并发被拒（non-ff）不影响同批新引用，失败引用不写快照', async (t) => {
+    const ctx = await setup(t);
+    const { ghBare, giteeBare, ghWork, giteeWork, runSync, root } = ctx;
+    const base = seedSharedMain(ctx);
+
+    const pushLog = path.join(root, 'push-calls.log');
+    const marker = path.join(root, 'race-fired');
+    // 在 Gitee 侧准备一个分叉提交（藏到 refs/tmp/* 下，不属于同步范围）。
+    const divWork = cloneRepo(giteeBare, path.join(root, 'diverge-work'));
+    fs.writeFileSync(path.join(divWork, 'div.txt'), 'diverge\n', 'utf8');
+    git(divWork, ['add', 'div.txt']);
+    git(divWork, ['commit', '-m', 'diverge']);
+    const diverge = git(divWork, ['rev-parse', 'HEAD']);
+    git(divWork, ['push', 'origin', `${diverge}:refs/tmp/diverge`]);
+
+    // GitHub 侧：race 领先 base（正常可快进到 Gitee），late/new1/new2 为新增分支。
+    git(ghWork, ['checkout', '-q', '-B', 'race', base]);
+    commitAndPush(ghWork, 'race.txt', 'gh\n', 'race advance', 'race');
+    git(ghWork, ['checkout', '-q', '-B', 'late', base]);
+    commitAndPush(ghWork, 'late.txt', 'late\n', 'late', 'late');
+    git(ghWork, ['checkout', '-q', '-B', 'new1', base]);
+    const new1 = commitAndPush(ghWork, 'n1.txt', 'n1\n', 'new1', 'new1');
+    git(ghWork, ['checkout', '-q', '-B', 'new2', base]);
+    const new2 = commitAndPush(ghWork, 'n2.txt', 'n2\n', 'new2', 'new2');
+    git(ghWork, ['checkout', '-q', 'main']);
+
+    // Gitee 侧 race 此刻与 base 一致（同步脚本 fetch 看到的就是它）。
+    git(giteeWork, ['push', 'origin', `${base}:refs/heads/race`]);
+
+    // fetch 完成后模拟对端并发推进：race 前进到分叉提交，late 被他人抢先创建。
+    // 于是本轮批量推送里 race/late 被客户端判定为 non-fast-forward，其余新引用照常成功。
+    const hookBody = `if [ "$1" = "prepared" ] && [ ! -f "${marker}" ]; then
+  if grep -q 'refs/remotes/gitee/' 2>/dev/null; then
+    : > "${marker}"
+    env -u GIT_CONFIG_GLOBAL git -C "${toPosixPath(giteeBare)}" update-ref refs/heads/race "${diverge}"
+    env -u GIT_CONFIG_GLOBAL git -C "${toPosixPath(giteeBare)}" update-ref refs/heads/late "${diverge}"
+  fi
+fi
+exit 0
+`;
+    const hooks = installGlobalHooks(root, {
+      'pre-push': pushCounterHookBody(pushLog),
+      'reference-transaction': hookBody,
+    });
+
+    const res = await runSync({ GIT_CONFIG_GLOBAL: hooks.configPath });
+    assert.equal(res.code, 0, `并发拒绝不得导致非零退出：\n${res.stdout}\n${res.stderr}`);
+
+    // 同批的两个新引用照常推送成功；被拒绝的引用保持远端原值不被覆盖。
+    assert.equal(revParse(giteeBare, 'refs/heads/new1'), new1);
+    assert.equal(revParse(giteeBare, 'refs/heads/new2'), new2);
+    assert.equal(revParse(giteeBare, 'refs/heads/race'), diverge, '被拒绝的引用不得被覆盖');
+    assert.equal(revParse(giteeBare, 'refs/heads/late'), diverge, '被拒绝的新增引用也不得被覆盖');
+    assert.ok(res.stdout.includes('被远端拒绝'), `应提示引用级并发拒绝，实际输出：\n${res.stdout}`);
+
+    // 快照只认远端实际状态行：未成功的引用沿用上一轮（首次即 00，不写条目）。
+    const snap = git(ghBare, ['show', 'refs/gitsync/state:state']);
+    assert.ok(!snap.includes('branch late '), `未成功的推送不得写入快照：\n${snap}`);
+    assert.ok(snap.includes('branch new1 1 1'), snap);
+    assert.ok(snap.includes('branch new2 1 1'), snap);
+
+    // 有状态行的引用级失败不重试：gitee 只推 1 次。
+    const calls = readPushCalls(pushLog);
+    assert.equal(calls.filter((c) => c === 'gitee').length, 1, `引用级失败不得整批重试：${JSON.stringify(calls)}`);
+  });
+
+  test('批量中的 up-to-date 状态行按成功处理并回填 (1,1)', async (t) => {
+    const ctx = await setup(t);
+    const { ghBare, giteeBare, ghWork, giteeWork, runSync, root } = ctx;
+    const base = seedSharedMain(ctx);
+
+    // GitHub 新增 already（Gitee 没有）、race（领先 base）与全新分支 fresh；
+    // 对端在 fetch 之后又把 already 变成同内容（up-to-date）、race 推进到分叉提交（non-ff）。
+    git(ghWork, ['push', 'origin', `${base}:refs/heads/already`]);
+    git(ghWork, ['checkout', '-q', '-B', 'race', base]);
+    commitAndPush(ghWork, 'race.txt', 'gh\n', 'race advance', 'race');
+    git(ghWork, ['checkout', '-q', '-B', 'fresh', 'main']);
+    const fresh = commitAndPush(ghWork, 'fresh.txt', 'fresh\n', 'fresh', 'fresh');
+    git(ghWork, ['checkout', '-q', 'main']);
+    git(giteeWork, ['push', 'origin', `${base}:refs/heads/race`]);
+
+    const divWork = cloneRepo(giteeBare, path.join(root, 'diverge-work'));
+    fs.writeFileSync(path.join(divWork, 'div.txt'), 'diverge\n', 'utf8');
+    git(divWork, ['add', 'div.txt']);
+    git(divWork, ['commit', '-m', 'diverge']);
+    const diverge = git(divWork, ['rev-parse', 'HEAD']);
+    git(divWork, ['push', 'origin', `${diverge}:refs/tmp/diverge`]);
+
+    // 同一批次里同时出现 `=`（already）、`*`（fresh）与 `!`（race），必须逐条解析。
+    const marker = path.join(root, 'dup-created');
+    const hookBody = `if [ "$1" = "prepared" ] && [ ! -f "${marker}" ]; then
+  if grep -q 'refs/remotes/gitee/' 2>/dev/null; then
+    : > "${marker}"
+    env -u GIT_CONFIG_GLOBAL git -C "${toPosixPath(giteeBare)}" update-ref refs/heads/already "${base}"
+    env -u GIT_CONFIG_GLOBAL git -C "${toPosixPath(giteeBare)}" update-ref refs/heads/race "${diverge}"
+  fi
+fi
+exit 0
+`;
+    const pushLog = path.join(root, 'push-calls.log');
+    const hooks = installGlobalHooks(root, {
+      'pre-push': pushCounterHookBody(pushLog),
+      'reference-transaction': hookBody,
+    });
+
+    const res = await runSync({ GIT_CONFIG_GLOBAL: hooks.configPath });
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    assert.equal(revParse(giteeBare, 'refs/heads/already'), base);
+    assert.equal(revParse(giteeBare, 'refs/heads/fresh'), fresh);
+    assert.equal(revParse(giteeBare, 'refs/heads/race'), diverge, '被拒绝的引用不得被覆盖');
+    assert.ok(
+      res.stdout.includes('已推送 新增分支 already'),
+      `up-to-date（=）状态行必须按成功处理，实际输出：\n${res.stdout}`,
+    );
+    const snap = git(ghBare, ['show', 'refs/gitsync/state:state']);
+    assert.ok(snap.includes('branch already 1 1'), snap);
+    assert.ok(snap.includes('branch fresh 1 1'), snap);
+    assert.ok(snap.includes('branch race 1 1'), snap);
+    assert.equal(readPushCalls(pushLog).filter((c) => c === 'gitee').length, 1);
+  });
+
+  test('保护分支整批拒绝：同批全部引用硬失败、不重试、快照不污染', async (t) => {
+    const ctx = await setup(t);
+    const { ghBare, giteeBare, ghWork, runSync, root } = ctx;
+
+    commitAndPush(ghWork, 'a.txt', 'a\n', 'main', 'main');
+    for (const b of ['p1', 'p2']) {
+      git(ghWork, ['checkout', '-q', '-B', b, 'main']);
+      commitAndPush(ghWork, `${b}.txt`, `${b}\n`, b, b);
+    }
+    git(ghWork, ['checkout', '-q', 'main']);
+    git(ghWork, ['tag', 'v1']);
+    git(ghWork, ['push', 'origin', 'refs/tags/v1']);
+
+    installPreReceiveScript(giteeBare, '#!/bin/sh\necho "protected branch: push declined" >&2\nexit 1\n');
+    const pushLog = path.join(root, 'push-calls.log');
+    const hooks = installGlobalHooks(root, { 'pre-push': pushCounterHookBody(pushLog) });
+
+    const res = await runSync({ GIT_CONFIG_GLOBAL: hooks.configPath });
+    assert.equal(res.code, 1, `整批拒绝必须以非零码退出：\n${res.stdout}\n${res.stderr}`);
+    assert.ok((res.stdout + res.stderr).includes('保护分支'));
+    for (const ref of ['refs/heads/main', 'refs/heads/p1', 'refs/heads/p2', 'refs/tags/v1']) {
+      assert.equal(revParse(giteeBare, ref), null, `${ref} 不得被写入`);
+    }
+
+    // 确定性拒绝不污染快照：首次出现的引用沿用 (0,0)，不产生条目。
+    const stateSha = revParse(ghBare, 'refs/gitsync/state');
+    const snap = stateSha ? git(ghBare, ['show', 'refs/gitsync/state:state']) : '';
+    for (const name of ['main', 'p1', 'p2']) {
+      assert.ok(!snap.includes(`branch ${name} `), `快照不应记录失败引用 ${name}：\n${snap}`);
+    }
+    assert.ok(!snap.includes('tag v1 '), snap);
+
+    const calls = readPushCalls(pushLog);
+    assert.equal(calls.filter((c) => c === 'gitee').length, 1, `确定性拒绝不得重试：${JSON.stringify(calls)}`);
+    assertNoTokenLeak(res);
+  });
+
+  test('连接级失败整批重试：首次失败后重试成功，持续失败最多重试 3 次', async (t) => {
+    // 场景 A：首次 gitee 推送“网络”失败，第 2 次成功。
+    const ctxA = await setup(t);
+    const pushLogA = path.join(ctxA.root, 'push-calls-a.log');
+    const markerA = path.join(ctxA.root, 'fail-once');
+    const hooksA = installGlobalHooks(ctxA.root, {
+      'pre-push': `printf '%s\\n' "\${1-unknown}" >> "${toPosixPath(pushLogA)}"
+if [ "$1" = "gitee" ] && [ ! -f "${markerA}" ]; then
+  : > "${markerA}"
+  echo "error: RPC failed; curl 56 OpenSSL SSL_read: Connection reset by peer, errno 104" >&2
+  exit 1
+fi
+exit 0
+`,
+    });
+    const mainA = commitAndPush(ctxA.ghWork, 'a.txt', 'a\n', 'main', 'main');
+    const rA = await ctxA.runSync({ GIT_CONFIG_GLOBAL: hooksA.configPath });
+    assert.equal(rA.code, 0, `首次连接失败后应整批重试成功：\n${rA.stdout}\n${rA.stderr}`);
+    assert.equal(revParse(ctxA.giteeBare, 'refs/heads/main'), mainA);
+    assert.equal(
+      readPushCalls(pushLogA).filter((c) => c === 'gitee').length,
+      2,
+      `连接级失败应整批重试（首次失败 + 重试成功 = 2 次）：${JSON.stringify(readPushCalls(pushLogA))}`,
+    );
+
+    // 场景 B：gitee 推送持续“网络”失败 → 最多 3 次后硬失败。
+    const ctxB = await setup(t);
+    const pushLogB = path.join(ctxB.root, 'push-calls-b.log');
+    const hooksB = installGlobalHooks(ctxB.root, {
+      'pre-push': `printf '%s\\n' "\${1-unknown}" >> "${toPosixPath(pushLogB)}"
+if [ "$1" = "gitee" ]; then
+  echo "error: RPC failed; curl 56 OpenSSL SSL_read: Connection reset by peer, errno 104" >&2
+  exit 1
+fi
+exit 0
+`,
+    });
+    commitAndPush(ctxB.ghWork, 'b.txt', 'b\n', 'main', 'main');
+    const rB = await ctxB.runSync({ GIT_CONFIG_GLOBAL: hooksB.configPath });
+    assert.equal(rB.code, 1, '重试耗尽必须以非零码退出');
+    assert.equal(revParse(ctxB.giteeBare, 'refs/heads/main'), null);
+    assert.equal(
+      readPushCalls(pushLogB).filter((c) => c === 'gitee').length,
+      3,
+      `连接级失败最多重试 3 次：${JSON.stringify(readPushCalls(pushLogB))}`,
+    );
+  });
+
+  test('状态快照与同 remote 的业务引用合并到一次批量推送（分叉合并场景共 2 次推送）', async (t) => {
+    const ctx = await setup(t);
+    const { ghBare, giteeBare, ghWork, giteeWork, runSync, root } = ctx;
+    const base = seedSharedMain(ctx);
+
+    const pushLog = path.join(root, 'push-calls.log');
+    const hooks = installGlobalHooks(root, { 'pre-push': pushCounterHookBody(pushLog) });
+    const ghReceive = installReceiveLog(ghBare, path.join(root, 'gh-receive.log'));
+
+    commitAndPush(ghWork, 'from-gh.txt', 'gh\n', 'gh side', 'main');
+    git(giteeWork, ['checkout', '-q', '-B', 'main', base]);
+    commitAndPush(giteeWork, 'from-gitee.txt', 'gitee\n', 'gitee side', 'main');
+    ghReceive.reset();
+
+    const res = await runSync({ GIT_CONFIG_GLOBAL: hooks.configPath });
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    const shaGh = revParse(ghBare, 'refs/heads/main');
+    assert.ok(shaGh && shaGh === revParse(giteeBare, 'refs/heads/main'), '两端必须收敛到同一合并提交');
+
+    const calls = readPushCalls(pushLog);
+    assert.equal(calls.filter((c) => c === 'gh').length, 1, `gh 业务引用与状态快照应合并为 1 次推送：${JSON.stringify(calls)}`);
+    assert.equal(calls.filter((c) => c === 'gitee').length, 1, `gitee 业务引用应为 1 次推送：${JSON.stringify(calls)}`);
+    assert.equal(calls.length, 2, `本轮应只有 2 次推送调用：${JSON.stringify(calls)}`);
+
+    const batches = ghReceive.batches();
+    assert.equal(batches.length, 1, `gh 只应收到 1 次推送：${JSON.stringify(batches)}`);
+    assert.deepEqual([...batches[0]].sort(), ['refs/gitsync/state', 'refs/heads/main']);
   });
 });

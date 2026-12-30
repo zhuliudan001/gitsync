@@ -325,3 +325,78 @@ export function runSyncScript({ env = {}, tmpDir, timeout = 150000, scriptPath =
     });
   });
 }
+
+// 在测试根目录安装一组“客户端” git 钩子并通过 GIT_CONFIG_GLOBAL 注入给同步脚本。
+// 钩子只影响同步脚本自身发起的 git 调用（测试里用 git()/run() 的初始化推送不受影响）。
+export function installGlobalHooks(root, hooks = {}) {
+  const hooksDir = path.join(root, 'sync-git-hooks');
+  fs.mkdirSync(hooksDir, { recursive: true });
+  for (const [name, body] of Object.entries(hooks)) {
+    const hookPath = path.join(hooksDir, name);
+    fs.writeFileSync(hookPath, body.startsWith('#!') ? body : `#!/bin/sh\n${body}`, 'utf8');
+    fs.chmodSync(hookPath, 0o755);
+  }
+  const configPath = path.join(root, 'sync-git-hooks-config');
+  fs.writeFileSync(configPath, `[core]\n\thooksPath = ${toPosixPath(hooksDir)}\n`, 'utf8');
+  return { configPath, hooksDir };
+}
+
+// pre-push 钩子体：每次 `git push` 调用记录一行远端名（$1 为 remote 名）。
+export function pushCounterHookBody(logPath) {
+  return `printf '%s\\n' "\${1-unknown}" >> "${toPosixPath(logPath)}"\nexit 0\n`;
+}
+
+export function readPushCalls(logPath) {
+  if (!fs.existsSync(logPath)) return [];
+  return fs.readFileSync(logPath, 'utf8').split(/\r?\n/).filter(Boolean);
+}
+
+// 在 bare 仓库装 pre-receive 钩子，按“每次 push 一组”记录服务端收到的引用名，
+// 用于断言“同一 remote 的多引用合并为一次批量推送”。
+export function installReceiveLog(bareDir, logPath) {
+  const hookDir = path.join(bareDir, 'hooks');
+  fs.mkdirSync(hookDir, { recursive: true });
+  const hookPath = path.join(hookDir, 'pre-receive');
+  fs.writeFileSync(
+    hookPath,
+    `#!/bin/sh\n{\n  printf '#push\\n'\n  while read -r old new ref; do printf '%s\\n' "$ref"; done\n} >> "${toPosixPath(logPath)}"\nexit 0\n`,
+    'utf8',
+  );
+  fs.chmodSync(hookPath, 0o755);
+  // 同步脚本用 GIT_CONFIG_GLOBAL 注入客户端 hooksPath，本地推送时该环境会被 receive-pack 继承；
+  // 这里把服务端仓库的 hooksPath 固定为自己的 hooks 目录（仓库级配置优先于全局），避免钩子被遮蔽。
+  git(bareDir, ['config', 'core.hooksPath', toPosixPath(hookDir)]);
+  return {
+    // 返回 [[ref, ref, ...], ...]：每个内部数组对应一次 push。
+    batches() {
+      if (!fs.existsSync(logPath)) return [];
+      const batches = [];
+      let current = null;
+      for (const line of fs.readFileSync(logPath, 'utf8').split(/\r?\n/)) {
+        if (!line) continue;
+        if (line === '#push') {
+          current = [];
+          batches.push(current);
+          continue;
+        }
+        if (current) current.push(line);
+      }
+      return batches;
+    },
+    reset() {
+      fs.rmSync(logPath, { force: true });
+    },
+  };
+}
+
+// 写一个 pre-receive 钩子，用固定脚本内容决定是否拒绝整批推送（模拟保护分支/权限拦截）。
+export function installPreReceiveScript(bareDir, script) {
+  const hookDir = path.join(bareDir, 'hooks');
+  fs.mkdirSync(hookDir, { recursive: true });
+  const hookPath = path.join(hookDir, 'pre-receive');
+  fs.writeFileSync(hookPath, script, 'utf8');
+  fs.chmodSync(hookPath, 0o755);
+  git(bareDir, ['config', 'core.hooksPath', toPosixPath(hookDir)]);
+  return hookPath;
+}
+

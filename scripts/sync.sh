@@ -290,40 +290,184 @@ load_ref_map "refs/remotes/gitee/heads/" "G_BRANCHES"
 load_ref_map "refs/remotes/gh/tags/" "GH_TAGS"
 load_ref_map "refs/remotes/gitee/tags/" "G_TAGS"
 
-# push_ref <remote> <oid> <dst_ref> <label> -> 0 ok, 2 deferred, 1 hard failure
+# ---------------------------------------------------------------------------
+# 推送三段式（批量、非原子）：
+#   A. 决策：只产出推送意图（remote/oid/dst/kind/key/label），不做任何网络写操作；
+#   B. 执行：同一 remote 的多条 refspec 合并成一次 `git push --porcelain`
+#      （不使用 --atomic、逐条不加 `+`），再按 --porcelain 状态行逐引用解析；
+#   C. 回填：只认远端实际状态行决定快照取值，未确认成功的引用一律回落到上一轮状态。
+# 合批不改变单引用判定结果：引用级拒绝（non-fast-forward/already exists 等）不重试、
+# 留待下一轮收敛；认证、保护分支等确定性拒绝立即判硬失败；只有连接级失败整批重试（≤3 次）。
+# ---------------------------------------------------------------------------
 HARD_FAILED=0
-push_ref() {
-  local remote="$1" oid="$2" dst="$3" label="$4"
-  local attempt out rc
+NET_FAILED=0
+
+declare -a PUSH_REMOTE=() PUSH_OID=() PUSH_DST=() PUSH_KIND=() PUSH_KEY=() PUSH_LABEL=()
+declare -a PUSH_DEPENDENT=() PUSH_RESULT=() PUSH_DETAIL=()
+declare -A STATE_FALLBACK=()
+
+# add_push_intent <remote> <oid> <dst> <branch|tag|state> <key> <label> <dependent>
+# dependent=1 表示该引用的推送结果决定快照取值：未成功时必须沿用上一轮快照。
+add_push_intent() {
+  PUSH_REMOTE+=("$1"); PUSH_OID+=("$2"); PUSH_DST+=("$3")
+  PUSH_KIND+=("$4"); PUSH_KEY+=("$5"); PUSH_LABEL+=("$6")
+  PUSH_DEPENDENT+=("${7:-0}")
+  PUSH_RESULT+=("")
+  PUSH_DETAIL+=("")
+}
+
+TAB=$'\t'
+declare -A BATCH_FLAG=() BATCH_SUMMARY=()
+
+# 解析 `git push --porcelain` 的状态行：<flag> \t <from>:<to> \t <summary>
+# 只认真正的状态行（"To <url>"、"Done"、git hint 等一律忽略），返回是否至少解析到一行。
+parse_push_status() {
+  local out="$1" line first second pair summary dst found=0
+  BATCH_FLAG=()
+  BATCH_SUMMARY=()
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    first="${line:0:1}"
+    second="${line:1:1}"
+    [ "$second" = "$TAB" ] || continue
+    case "$first" in
+      ' '|'+'|'*'|'!'|'=') ;;
+      *) continue ;;
+    esac
+    pair="${line:2}"
+    case "$pair" in
+      *"$TAB"*) ;;
+      *) continue ;;
+    esac
+    summary="${pair#*"$TAB"}"
+    dst="${pair%%"$TAB"*}"
+    dst="${dst#*:}"
+    [ -n "$dst" ] || continue
+    BATCH_FLAG["$dst"]="$first"
+    BATCH_SUMMARY["$dst"]="$summary"
+    found=1
+  done <<< "$out"
+  [ "$found" -eq 1 ]
+}
+
+# 引用级判定只依赖远端状态行：
+#   ok    = 已是最新 / 新建 / 快进
+#   defer = 并发拒绝（下一轮自动收敛，本轮不重试）
+#   hard  = 确定性拒绝（认证、保护分支、权限等，重试不会成功）
+classify_push_status() {
+  case "$1" in
+    ' '|'+'|'*'|'=') printf 'ok'; return 0 ;;
+  esac
+  case "$2" in
+    *'non-fast-forward'*|*'fetch first'*|*'already exists'*|*'stale info'*|*'failed to update ref'*|*'cannot lock ref'*) printf 'defer' ;;
+    *) printf 'hard' ;;
+  esac
+}
+
+push_troubleshoot_hint() {
+  echo "排查建议：1) 检查令牌权限（Gitee 令牌需 projects 权限）；2) 检查目标平台保护分支是否拦截了推送（Gitee 保护分支/GitHub Rulesets 需放行或调整规则）；3) 确认目标仓库存在。" >&2
+}
+
+# push_batch <remote> <intent index...>：该 remote 的全部意图合并为一次非原子推送。
+# 引用级结果写到 PUSH_RESULT/PUSH_DETAIL；脚本级返回 0 表示批量推送流程已处理完
+# （引用被拒绝不算脚本级失败，只有 HARD_FAILED 才影响退出码）。
+push_batch() {
+  local remote="$1"
+  shift
+  local -a idxs=("$@")
+  local -a specs=()
+  local i attempt out rc dst flag summary verdict any_hard
+  for i in "${idxs[@]}"; do
+    specs+=("${PUSH_OID[$i]}:${PUSH_DST[$i]}")
+  done
   for attempt in 1 2 3; do
-    out=$(with_auth "$remote" -C "$REPO_DIR" push "$remote" "${oid}:${dst}" 2>&1)
+    out=$(with_auth "$remote" -C "$REPO_DIR" push --porcelain "$remote" "${specs[@]}" 2>&1)
     rc=$?
     sanitize_into out "$out"
     if [ "$rc" -eq 0 ]; then
-      echo "已推送 ${label} -> ${remote}"
+      parse_push_status "$out" || true
+      for i in "${idxs[@]}"; do
+        PUSH_RESULT[$i]="ok"
+        PUSH_DETAIL[$i]="${BATCH_SUMMARY[${PUSH_DST[$i]}]:-}"
+      done
       return 0
     fi
-    if printf '%s' "$out" | grep -Eiq 'non-fast-forward|fetch first|\[rejected\].*(already exists|non-fast-forward)'; then
-      echo "提示：推送 ${label} -> ${remote} 因远端并发更新被拒绝（non-fast-forward），跳过本轮、下轮自动收敛。"
-      return 2
+    if parse_push_status "$out"; then
+      # 有状态行：引用级结果以状态行为准，绝不整批重试。
+      any_hard=0
+      for i in "${idxs[@]}"; do
+        dst="${PUSH_DST[$i]}"
+        if [ -z "${BATCH_FLAG[$dst]:-}" ]; then
+          # 没有该引用的状态行就无法确认远端结果，不能乐观记成成功。
+          PUSH_RESULT[$i]="hard"
+          PUSH_DETAIL[$i]="未收到该引用的远端状态行"
+          any_hard=1
+          continue
+        fi
+        flag="${BATCH_FLAG[$dst]}"
+        summary="${BATCH_SUMMARY[$dst]}"
+        verdict=$(classify_push_status "$flag" "$summary")
+        PUSH_RESULT[$i]="$verdict"
+        PUSH_DETAIL[$i]="$summary"
+        if [ "$verdict" = "hard" ]; then any_hard=1; fi
+      done
+      if [ "$any_hard" -eq 1 ]; then
+        HARD_FAILED=1
+        echo "错误：推送到 ${remote} 出现确定性拒绝（引用级失败不重试）：${out}" >&2
+        push_troubleshoot_hint
+      fi
+      return 0
     fi
+    # 无状态行：只可能是连接/传输层问题。确定性拒因（认证、仓库不存在等）不重试。
     if ! is_retryable_failure "$out"; then
-      break
+      for i in "${idxs[@]}"; do
+        PUSH_RESULT[$i]="hard"
+        PUSH_DETAIL[$i]="确定性失败（未重试）"
+      done
+      HARD_FAILED=1
+      echo "错误：推送到 ${remote} 失败（确定性失败，未重试）：${out}" >&2
+      push_troubleshoot_hint
+      return 1
     fi
     if [ "$attempt" -lt 3 ]; then
       sleep $((attempt * 3))
     fi
   done
-  HARD_FAILED=1
-  echo "错误：推送 ${label} -> ${remote} 失败：${out}" >&2
-  echo "排查建议：1) 检查令牌权限（Gitee 令牌需 projects 权限）；2) 检查目标平台保护分支是否拦截了推送（Gitee 保护分支/GitHub Rulesets 需放行或调整规则）；3) 确认目标仓库存在。" >&2
+  for i in "${idxs[@]}"; do
+    PUSH_RESULT[$i]="hard"
+    PUSH_DETAIL[$i]="连接级失败（已重试 3 次）"
+  done
+  # 连接级失败重试耗尽不属于“确定性拒绝”，用独立标记驱动非零退出，HARD_FAILED 仍只表示确定性拒绝。
+  NET_FAILED=1
+  echo "错误：推送到 ${remote} 连接级失败（已重试 3 次）：${out}" >&2
+  push_troubleshoot_hint
   return 1
+}
+
+# batch_indices <remote>：收集该 remote 尚未有推送结果的意图索引到 BATCH_IDX。
+BATCH_IDX=()
+batch_indices() {
+  BATCH_IDX=()
+  local i
+  for i in "${!PUSH_REMOTE[@]}"; do
+    if [ "${PUSH_REMOTE[$i]}" = "$1" ] && [ -z "${PUSH_RESULT[$i]}" ]; then
+      BATCH_IDX+=("$i")
+    fi
+  done
+}
+
+run_remote_batch() {
+  batch_indices "$1"
+  if [ "${#BATCH_IDX[@]}" -gt 0 ]; then
+    push_batch "$1" "${BATCH_IDX[@]}"
+  fi
+  return 0
 }
 
 CONFLICT_BRANCHES=()
 CONFLICT_TAGS=()
 
-# 5. Sync branches
+# 5. 阶段 A：分支决策（只产出推送意图，不做网络写操作）
 branches=$(printf '%s\n' "${!GH_BRANCHES[@]}" "${!G_BRANCHES[@]}" | sed '/^$/d' | sort -u)
 while IFS= read -r b; do
   [ -z "$b" ] && continue
@@ -346,9 +490,9 @@ while IFS= read -r b; do
       if [ -z "$mb_sha" ]; then
         CONFLICT_BRANCHES+=("${b}（两端历史无共同祖先，未自动合并）")
       elif [ "$mb_sha" = "$sha_gh" ]; then
-        push_ref gh "$sha_g" "$dst" "分支 ${b}（Gitee 快进）" || true
+        add_push_intent gh "$sha_g" "$dst" branch "branch:${b}" "分支 ${b}（Gitee 快进）" 0
       elif [ "$mb_sha" = "$sha_g" ]; then
-        push_ref gitee "$sha_gh" "$dst" "分支 ${b}（GitHub 快进）" || true
+        add_push_intent gitee "$sha_gh" "$dst" branch "branch:${b}" "分支 ${b}（GitHub 快进）" 0
       else
         merge_out=$(git -C "$REPO_DIR" merge-tree --write-tree "$sha_gh" "$sha_g" 2>&1)
         merge_rc=$?
@@ -357,8 +501,9 @@ while IFS= read -r b; do
           tree_oid="${tree_oid%$'\r'}"
           merge_sha=$(printf 'Merge branch %s between GitHub and Gitee\n' "$b" | git -C "$REPO_DIR" commit-tree "$tree_oid" -p "$sha_gh" -p "$sha_g")
           echo "分支 ${b} 分叉已自动合并（${merge_sha}），推送到两端。"
-          push_ref gh "$merge_sha" "$dst" "合并分支 ${b}" || true
-          push_ref gitee "$merge_sha" "$dst" "合并分支 ${b}" || true
+          # 两端都已存在该分支，合并提交推送成败不影响快照取值（仍为 11）。
+          add_push_intent gh "$merge_sha" "$dst" branch "branch:${b}" "合并分支 ${b}" 0
+          add_push_intent gitee "$merge_sha" "$dst" branch "branch:${b}" "合并分支 ${b}" 0
         elif [ "$merge_rc" -eq 129 ]; then
           # Git < 2.38 不支持 --write-tree，用法错误固定退出码 129（比匹配可能被本地化的 usage 文本可靠）。
           HARD_FAILED=1
@@ -371,12 +516,10 @@ while IFS= read -r b; do
     fi
   elif [ "$in_gh" = "1" ] && [ "$in_g" = "0" ]; then
     if [ "$prev_gh" = "0" ]; then
-      if push_ref gitee "$sha_gh" "$dst" "新增分支 ${b}（GitHub -> Gitee）"; then
-        next_code="11"
-      else
-        # 推送未成功时沿用上轮状态（通常 00=从未见过）：记成 (1,0) 会让下轮误判为“对端已删除”而永久不再重试。
-        next_code="$prev_code"
-      fi
+      add_push_intent gitee "$sha_gh" "$dst" branch "branch:${b}" "新增分支 ${b}（GitHub -> Gitee）" 1
+      # 推送未成功时沿用上轮状态（通常 00=从未见过）：记成 (1,0) 会让下轮误判为“对端已删除”而永久不再重试。
+      STATE_FALLBACK["branch:${b}"]="$prev_code"
+      next_code="11"
     else
       echo "分支 ${b} 在 Gitee 已被删除，按“不传播删除”保持 GitHub 单边存在（不回推复活）。"
       next_code="10"
@@ -384,11 +527,9 @@ while IFS= read -r b; do
   elif [ "$in_gh" = "0" ] && [ "$in_g" = "1" ]; then
     prev_g="${prev_code:1:1}"
     if [ "$prev_g" = "0" ]; then
-      if push_ref gh "$sha_g" "$dst" "新增分支 ${b}（Gitee -> GitHub）"; then
-        next_code="11"
-      else
-        next_code="$prev_code"
-      fi
+      add_push_intent gh "$sha_g" "$dst" branch "branch:${b}" "新增分支 ${b}（Gitee -> GitHub）" 1
+      STATE_FALLBACK["branch:${b}"]="$prev_code"
+      next_code="11"
     else
       echo "分支 ${b} 在 GitHub 已被删除，按“不传播删除”保持 Gitee 单边存在（不回推复活）。"
       next_code="01"
@@ -397,7 +538,7 @@ while IFS= read -r b; do
   NEXT_STATE["branch:${b}"]="$next_code"
 done <<< "$branches"
 
-# 6. Sync tags
+# 6. 阶段 A：标签决策（同样只产出推送意图）
 tags=$(printf '%s\n' "${!GH_TAGS[@]}" "${!G_TAGS[@]}" | sed '/^$/d' | sort -u)
 while IFS= read -r t; do
   [ -z "$t" ] && continue
@@ -420,23 +561,19 @@ while IFS= read -r t; do
     fi
   elif [ "$in_gh" = "1" ] && [ "$in_g" = "0" ]; then
     if [ "$prev_gh" = "0" ]; then
-      if push_ref gitee "$sha_gh" "$dst" "新增标签 ${t}（GitHub -> Gitee）"; then
-        next_code="11"
-      else
-        # 同分支：推送未成功时沿用上轮状态，避免下轮误判为“对端已删除”而不再重试。
-        next_code="$prev_code"
-      fi
+      add_push_intent gitee "$sha_gh" "$dst" tag "tag:${t}" "新增标签 ${t}（GitHub -> Gitee）" 1
+      # 同分支：推送未成功时沿用上轮状态，避免下轮误判为“对端已删除”而不再重试。
+      STATE_FALLBACK["tag:${t}"]="$prev_code"
+      next_code="11"
     else
       echo "标签 ${t} 在 Gitee 已被删除，按“不传播删除”保持 GitHub 单边存在（不回推复活）。"
       next_code="10"
     fi
   elif [ "$in_gh" = "0" ] && [ "$in_g" = "1" ]; then
     if [ "$prev_g" = "0" ]; then
-      if push_ref gh "$sha_g" "$dst" "新增标签 ${t}（Gitee -> GitHub）"; then
-        next_code="11"
-      else
-        next_code="$prev_code"
-      fi
+      add_push_intent gh "$sha_g" "$dst" tag "tag:${t}" "新增标签 ${t}（Gitee -> GitHub）" 1
+      STATE_FALLBACK["tag:${t}"]="$prev_code"
+      next_code="11"
     else
       echo "标签 ${t} 在 GitHub 已被删除，按“不传播删除”保持 Gitee 单边存在（不回推复活）。"
       next_code="01"
@@ -445,7 +582,30 @@ while IFS= read -r t; do
   NEXT_STATE["tag:${t}"]="$next_code"
 done <<< "$tags"
 
-# 7. Persist updated state snapshot to GitHub STATE_REF (only when changed)
+# 7. 阶段 B：同一 remote 的多引用合并为一次非原子批量推送
+#    gitee 批次先执行（其结果也是快照的输入）；gh 批次中若有“推送结果决定快照”的意图，
+#    必须先执行，快照才能按实际状态行回填。
+run_remote_batch gitee
+GH_HAS_DEPENDENT=0
+for i in "${!PUSH_REMOTE[@]}"; do
+  if [ "${PUSH_REMOTE[$i]}" = "gh" ] && [ "${PUSH_DEPENDENT[$i]}" = "1" ]; then
+    GH_HAS_DEPENDENT=1
+  fi
+done
+if [ "$GH_HAS_DEPENDENT" = "1" ]; then
+  run_remote_batch gh
+fi
+
+# 8. 阶段 C：只按远端实际状态行回填快照；未确认成功的引用一律回落到上一轮状态
+for i in "${!PUSH_REMOTE[@]}"; do
+  [ "${PUSH_KIND[$i]}" = "state" ] && continue
+  [ "${PUSH_DEPENDENT[$i]}" = "1" ] || continue
+  if [ "${PUSH_RESULT[$i]}" != "ok" ]; then
+    NEXT_STATE["${PUSH_KEY[$i]}"]="${STATE_FALLBACK[${PUSH_KEY[$i]}]:-00}"
+  fi
+done
+
+# 9. 状态快照（仅内容变化时生成新提交），与同 remote 尚未推送的业务引用合批推送
 snapshot_text=""
 while IFS= read -r key; do
   [ -z "$key" ] && continue
@@ -465,10 +625,31 @@ if [ "$prev_normalized" != "$next_normalized" ] || [ -z "$prev_state_sha" ]; the
   else
     state_commit=$(printf 'chore: update GitSync state snapshot\n' | git -C "$REPO_DIR" commit-tree "$tree_sha")
   fi
-  push_ref gh "$state_commit" "$STATE_REF" "同步状态快照" || echo "提示：状态快照本轮未写入远端（不影响业务分支/标签结果，下轮自动重试）。"
+  # 快照 refspec 与同 remote 的业务引用共用一次批量推送（仅在快照内容不依赖该批次结果时才会同时存在）。
+  add_push_intent gh "$state_commit" "$STATE_REF" state "state" "同步状态快照" 0
 fi
 
-# 8. Align Gitee default branch with GitHub (best-effort, warnings only)
+run_remote_batch gh
+
+# 10. 输出逐引用结果（状态行 → 可读结论）
+for i in "${!PUSH_REMOTE[@]}"; do
+  case "${PUSH_RESULT[$i]}" in
+    ok)
+      echo "已推送 ${PUSH_LABEL[$i]} -> ${PUSH_REMOTE[$i]}"
+      ;;
+    defer)
+      echo "提示：推送 ${PUSH_LABEL[$i]} -> ${PUSH_REMOTE[$i]} 被远端拒绝（${PUSH_DETAIL[$i]}），本轮跳过、下一轮自动收敛。"
+      ;;
+    *)
+      echo "错误：推送 ${PUSH_LABEL[$i]} -> ${PUSH_REMOTE[$i]} 未成功（${PUSH_DETAIL[$i]}）。" >&2
+      ;;
+  esac
+  if [ "${PUSH_KIND[$i]}" = "state" ] && [ "${PUSH_RESULT[$i]}" != "ok" ]; then
+    echo "提示：状态快照本轮未写入远端（不影响业务分支/标签结果，下轮自动重试）。" >&2
+  fi
+done
+
+# 11. Align Gitee default branch with GitHub (best-effort, warnings only)
 if [ -n "$GITEE_OWNER" ] && [ -n "$GITEE_REPO" ]; then
   gh_ls_out=$(with_auth gh -C "$REPO_DIR" ls-remote --symref gh HEAD 2>/dev/null || true)
   gh_first_line="${gh_ls_out%%$'\n'*}"
@@ -498,7 +679,7 @@ if [ -n "$GITEE_OWNER" ] && [ -n "$GITEE_REPO" ]; then
   fi
 fi
 
-# 9. Conflict Issue lifecycle on GitHub
+# 12. Conflict Issue lifecycle on GitHub
 list_open_conflict_issues() {
   if ! curl_run GET "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" "" github; then
     echo "警告：查询 GitHub Issues 网络失败。" >&2
@@ -595,7 +776,7 @@ elif [ "${#CONFLICT_BRANCHES[@]}" -gt 0 ] || [ "${#CONFLICT_TAGS[@]}" -gt 0 ]; t
   for item in ${CONFLICT_TAGS[@]+"${CONFLICT_TAGS[@]}"}; do echo "  - 标签冲突: $item" >&2; done
 fi
 
-if [ "${#CONFLICT_BRANCHES[@]}" -gt 0 ] || [ "${#CONFLICT_TAGS[@]}" -gt 0 ] || [ "$HARD_FAILED" -ne 0 ]; then
+if [ "${#CONFLICT_BRANCHES[@]}" -gt 0 ] || [ "${#CONFLICT_TAGS[@]}" -gt 0 ] || [ "$HARD_FAILED" -ne 0 ] || [ "$NET_FAILED" -ne 0 ]; then
   exit 1
 fi
 

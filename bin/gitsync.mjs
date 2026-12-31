@@ -27,7 +27,7 @@ function printHelp() {
 说明:
   - 生成的 workflow 为自包含工作流（内联同步脚本），推送到 GitHub 默认分支后生效。
   - 仅需配置一个 Secret：GITEE_TOKEN（Gitee 私人令牌，需勾选 projects 权限）。
-  - 触发规则：GitHub push 即时触发；Gitee 每 5 分钟定时轮询；支持 Actions 页手动 Run workflow。`);
+  - 触发规则：GitHub push 即时触发；默认不配置定时轮询（Gitee 侧更新需手动 Run workflow，或自行在 workflow 中加 schedule）；支持 Actions 页手动 Run workflow。`);
 }
 
 function parseArgs(argv) {
@@ -131,8 +131,6 @@ function buildWorkflowYaml({ giteeOwner, giteeRepo, createIfMissing, scriptText 
     "      - '**'",
     '    tags:',
     "      - '**'",
-    '  schedule:',
-    "    - cron: '*/5 * * * *'",
     '  workflow_dispatch:',
     '',
     'permissions:',
@@ -305,7 +303,7 @@ async function main() {
     console.log('\n下一步：');
     console.log(`  git add ${WORKFLOW_REL.replace(/\\/g, '/')} && git commit -m "chore: add GitSync bidirectional sync" && git push`);
     console.log('  - GitHub -> Gitee：push 后自动触发。');
-    console.log('  - Gitee -> GitHub：每 5 分钟轮询一次（定时任务仅在默认分支生效），或在仓库 Actions 页手动点击 "GitSync (GitHub <-> Gitee)" -> "Run workflow" 立即同步。');
+    console.log('  - Gitee -> GitHub：默认不配置定时触发，需在仓库 Actions 页点击 "GitSync (GitHub <-> Gitee)" -> "Run workflow" 手动同步；如需定时可在 workflow 中自行添加 schedule（仅在默认分支生效）。');
     console.log('  - 首次同步遇到分支历史分叉会自动合并；如有冲突会自动创建 [GitSync] 同步冲突待处理 Issue 提醒你。');
   } finally {
     if (rl) rl.close();

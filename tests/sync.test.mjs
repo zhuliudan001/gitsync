@@ -699,4 +699,107 @@ exit 0
     assert.equal(batches.length, 1, `gh 只应收到 1 次推送：${JSON.stringify(batches)}`);
     assert.deepEqual([...batches[0]].sort(), ['refs/gitsync/state', 'refs/heads/main']);
   });
+
+  test('Gitee 预检遇 429/5xx 退避重试后成功完成同步', async (t) => {
+    const ctx = await setup(t);
+    const { giteeBare, ghWork, server, runSync } = ctx;
+    const mainSha = commitAndPush(ghWork, 'a.txt', 'a\n', 'main', 'main');
+    // /user 首次 429（限流），目标仓库检查首次 503（服务端故障）：都属于可重试的瞬时失败。
+    server.state.userStatuses = [429];
+    server.state.repoGetStatuses = [503];
+
+    const res = await runSync({
+      GITEE_OWNER: '',
+      GITEE_AUTH_USER: '',
+      CREATE_IF_MISSING: 'true',
+      GITSYNC_API_RETRY_DELAYS: '1 1 1',
+    });
+    assert.equal(res.code, 0, `限流应重试而非直接失败：\n${res.stdout}\n${res.stderr}`);
+    assert.equal(revParse(giteeBare, 'refs/heads/main'), mainSha, '重试后同步应正常完成');
+    assert.equal(
+      server.state.calls.filter((c) => c.pathname === '/api/v5/user').length,
+      2,
+      '/user 应在 429 后重试一次',
+    );
+    // 预检（1 次 503 + 1 次重试）之外，后续默认分支对齐还会再查一次仓库信息。
+    assert.ok(
+      server.state.calls.filter((c) => c.pathname === '/api/v5/repos/alice/demo' && c.method === 'GET').length >= 2,
+      '目标仓库检查应在 503 后重试',
+    );
+    assert.ok(res.stderr.includes('HTTP 429'), `应提示 429 限流并声明将重试：\n${res.stderr}`);
+    assert.ok(res.stderr.includes('HTTP 503'), `应提示 503 服务端故障并声明将重试：\n${res.stderr}`);
+    assertNoTokenLeak(res);
+  });
+
+  test('Gitee 预检持续 429：重试耗尽后明确报错且不写快照', async (t) => {
+    const ctx = await setup(t);
+    const { ghBare, giteeBare, ghWork, server, runSync } = ctx;
+    commitAndPush(ghWork, 'a.txt', 'a\n', 'main', 'main');
+    server.state.userStatuses = [429, 429, 429, 429];
+
+    const res = await runSync({
+      GITEE_OWNER: '',
+      GITEE_AUTH_USER: '',
+      GITSYNC_API_RETRY_DELAYS: '1 1 1',
+    });
+    assert.equal(res.code, 1, '重试耗尽必须以非零码退出');
+    assert.equal(
+      server.state.calls.filter((c) => c.pathname === '/api/v5/user').length,
+      4,
+      '应为首次 + 3 次重试',
+    );
+    assert.ok(res.stderr.includes('429') && res.stderr.includes('限流'), `应明确说明是限流问题：\n${res.stderr}`);
+    assert.equal(revParse(ghBare, 'refs/gitsync/state'), null, '预检失败不得写入状态快照');
+    assert.deepEqual(readRefsState(giteeBare), [], '预检失败不得推送任何引用');
+    assertNoTokenLeak(res);
+  });
+
+  test('Gitee 预检 401：不重试、立即失败并给出令牌指引', async (t) => {
+    const ctx = await setup(t);
+    const { ghWork, server, runSync } = ctx;
+    commitAndPush(ghWork, 'a.txt', 'a\n', 'main', 'main');
+    server.state.userStatuses = [401];
+
+    const started = Date.now();
+    // 退避给到 5s：只要发生一次重试，耗时就必然超过下面的阈值。
+    const res = await runSync({
+      GITEE_OWNER: '',
+      GITEE_AUTH_USER: '',
+      GITSYNC_API_RETRY_DELAYS: '5 5 5',
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.code, 1, '401 属于确定性失败，必须退出非零');
+    assert.equal(
+      server.state.calls.filter((c) => c.pathname === '/api/v5/user').length,
+      1,
+      '401 不得重试',
+    );
+    assert.ok(elapsed < 5000, `401 必须立即失败、不得等待退避（实际 ${elapsed}ms）`);
+    assert.ok(res.stderr.includes('HTTP 401'), `错误信息应包含 HTTP 状态码：\n${res.stderr}`);
+    assert.ok(res.stderr.includes('令牌'), `错误信息应给出令牌权限指引：\n${res.stderr}`);
+    assert.ok(!res.stderr.includes('后重试'), `确定性失败不应出现重试提示：\n${res.stderr}`);
+    assertNoTokenLeak(res);
+  });
+
+  test('Gitee API 网络不可达（curl 000）：退避重试 3 次后报网络错误', async (t) => {
+    const ctx = await setup(t);
+    const { ghWork, runSync } = ctx;
+    commitAndPush(ghWork, 'a.txt', 'a\n', 'main', 'main');
+
+    const res = await runSync({
+      GITEE_OWNER: '',
+      GITEE_AUTH_USER: '',
+      GITEE_BASE_URL: 'http://127.0.0.1:1',
+      GITSYNC_API_RETRY_DELAYS: '1 1 1',
+    });
+    assert.equal(res.code, 1, '网络不可达在重试耗尽后必须非零退出');
+    assert.equal(
+      (res.stderr.match(/后重试（第/g) || []).length,
+      3,
+      `连接级失败应重试 3 次：\n${res.stderr}`,
+    );
+    assert.ok(res.stderr.includes('HTTP 000'), `应报告网络错误码：\n${res.stderr}`);
+    assert.ok(res.stderr.includes('网络不可达或超时'), `应明确说明是网络问题：\n${res.stderr}`);
+    assertNoTokenLeak(res);
+  });
 });

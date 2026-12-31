@@ -143,6 +143,8 @@ curl_run() {
     fi
     echo "HTTP 网络请求失败：${err}" >&2
     RESP_CODE="000"
+    # curl 失败时不会写响应体；补一个空文件，避免调用方读取时出现 shell 报错。
+    : > "$RESP_FILE"
     return 1
   fi
   RESP_CODE="$code"
@@ -155,10 +157,48 @@ gitee_api() {
   curl_run "$method" "${GITEE_BASE_URL}${api_path}${sep}access_token=${GITEE_TOKEN}" "$body" gitee
 }
 
+# 429（限流）、5xx（服务端故障）与 curl 网络错误（RESP_CODE=000，含 curl 28/35/56）可重试；
+# 其余状态码（400/401/403/404 等）是确定性结果，立即返回。
+api_code_retryable() {
+  case "${RESP_CODE:-000}" in
+    429|5??|000) return 0 ;;
+  esac
+  return 1
+}
+
+# run_with_api_retry <描述> <命令...>：只读 API 调用的有界退避重试。
+# 保持被包装命令的返回码与 RESP_CODE 契约，只在“可重试的瞬时失败”上追加等待。
+run_with_api_retry() {
+  local label="$1"
+  shift
+  local -a delays=()
+  read -r -a delays <<< "$API_RETRY_DELAYS"
+  local attempt=1 rc delay
+  while :; do
+    if "$@"; then rc=0; else rc=1; fi
+    if ! api_code_retryable; then
+      return "$rc"
+    fi
+    if [ "$attempt" -gt "${#delays[@]}" ]; then
+      echo "错误：${label} 持续失败（HTTP ${RESP_CODE}），已重试 ${#delays[@]} 次仍未成功。HTTP 429 表示 Gitee 限流、5xx 表示服务端故障、000 表示网络不可达或超时（curl 000/28/35/56）；请稍后重试或降低同步频率。" >&2
+      return "$rc"
+    fi
+    delay="${delays[$((attempt - 1))]}"
+    if [ $((API_RETRY_SPENT + delay)) -gt "$API_RETRY_BUDGET" ]; then
+      echo "提示：${label} 连续失败（HTTP ${RESP_CODE}），本轮退避等待已达上限 ${API_RETRY_BUDGET}s，不再重试。" >&2
+      return "$rc"
+    fi
+    echo "提示：${label} 返回 HTTP ${RESP_CODE}（限流/网络类，可重试），${delay}s 后重试（第 ${attempt}/${#delays[@]} 次）。" >&2
+    sleep "$delay"
+    API_RETRY_SPENT=$((API_RETRY_SPENT + delay))
+    attempt=$((attempt + 1))
+  done
+}
+
 # 1. Resolve token login, GITEE_OWNER and GITEE_AUTH_USER
 TOKEN_LOGIN=""
 if [ -z "$GITEE_AUTH_USER" ] || [ -z "$GITEE_OWNER" ] || [ "$CREATE_IF_MISSING" = "true" ]; then
-  if ! gitee_api GET "/api/v5/user" || [[ ! "$RESP_CODE" =~ ^2 ]]; then
+  if ! run_with_api_retry "校验 Gitee 令牌并查询用户名（GET /api/v5/user）" gitee_api GET "/api/v5/user" || [[ ! "$RESP_CODE" =~ ^2 ]]; then
     api_msg=$(FIELD_NAME="message" json_field < "$RESP_FILE" 2>/dev/null || true)
     sanitize_into api_msg "$api_msg"
     echo "错误：访问 Gitee /user 校验令牌或查询用户名失败（HTTP ${RESP_CODE}）${api_msg:+：$api_msg}。请确认令牌有效且已勾选 user_info（查询用户名，默认已勾）与 projects（仓库）权限；若无 user_info 权限且已明确目标属主与认证账号，可同时指定 GITEE_AUTH_USER 与 GITEE_OWNER 跳过 /user 查询。" >&2
@@ -184,7 +224,7 @@ fi
 
 # 2. Optionally create missing Gitee repository
 if [ "$CREATE_IF_MISSING" = "true" ]; then
-  if ! gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"; then
+  if ! run_with_api_retry "检查 Gitee 目标仓库（GET /api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}）" gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"; then
     echo "错误：查询 Gitee 目标仓库失败。" >&2
     exit 1
   fi
@@ -671,7 +711,7 @@ if [ -n "$GITEE_OWNER" ] && [ -n "$GITEE_REPO" ]; then
       ;;
   esac
   if [ -n "$gh_default" ]; then
-    if gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}" && [[ "$RESP_CODE" =~ ^2 ]]; then
+    if run_with_api_retry "查询 Gitee 仓库默认分支（GET /api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}）" gitee_api GET "/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}" && [[ "$RESP_CODE" =~ ^2 ]]; then
       g_default=$(FIELD_NAME="default_branch" json_field < "$RESP_FILE" 2>/dev/null || true)
       if [ -n "$g_default" ] && [ "$g_default" != "$gh_default" ]; then
         # Gitee 要求 PATCH body 中 name 必填，缺省会返回 400 {"messages":["name is missing"]}。
@@ -690,7 +730,7 @@ fi
 
 # 12. Conflict Issue lifecycle on GitHub
 list_open_conflict_issues() {
-  if ! curl_run GET "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" "" github; then
+  if ! run_with_api_retry "查询 GitHub Issues 列表" curl_run GET "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" "" github; then
     echo "警告：查询 GitHub Issues 网络失败。" >&2
     echo ""
     return 0

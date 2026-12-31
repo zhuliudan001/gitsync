@@ -133,6 +133,10 @@ export async function startMockServer(options = {}) {
     calls: [],
     failNextDefaultBranchPatch: false,
     failCreateRepo: false,
+    // 依次对 GET /api/v5/user 返回的状态码队列（模拟 429/5xx 限流与瞬时故障，空则正常处理）。
+    userStatuses: [],
+    // 依次对 GET /api/v5/repos/:owner/:repo 返回的状态码队列。
+    repoGetStatuses: [],
     nextIssueNumber: 1,
   };
 
@@ -164,6 +168,8 @@ export async function startMockServer(options = {}) {
 
     // Gitee APIs
     if (pathname === '/api/v5/user' && req.method === 'GET') {
+      const forced = Number(state.userStatuses.shift() || 0);
+      if (forced >= 400) return send(forced, { message: forced === 429 ? 'rate limit exceeded' : 'simulated api failure' });
       const tok = u.searchParams.get('access_token');
       if (tok !== state.validToken) return send(401, { message: 'Invalid token' });
       return send(200, { login: state.giteeLogin });
@@ -183,6 +189,8 @@ export async function startMockServer(options = {}) {
     if (repoMatch) {
       const key = `${decodeURIComponent(repoMatch[1])}/${decodeURIComponent(repoMatch[2])}`;
       if (req.method === 'GET') {
+        const forced = Number(state.repoGetStatuses.shift() || 0);
+        if (forced >= 400) return send(forced, { message: 'simulated repo api failure' });
         const repo = state.repos.get(key);
         return repo ? send(200, repo) : send(404, { message: 'Not Found Project' });
       }

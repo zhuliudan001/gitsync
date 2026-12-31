@@ -9,7 +9,7 @@
 ```text
   GitHub push ──(即时触发 Actions)──┐
                                    ├──► GitHub Actions 运行同步脚本
-  每 5 分钟定时轮询 / 手动触发 ──────┘      1. 拉取两端分支与标签到临时仓库（隔离命名空间）
+  手动触发 Run workflow ─────────────┘      1. 拉取两端分支与标签到临时仓库（隔离命名空间）
                                            2. 读取上次同步快照 refs/gitsync/state
                                            3. 逐引用收敛：一致跳过 / 快进 / merge-tree 自动合并
                                            4. 非强制推送回两端（并发冲突留待下轮，绝不强推覆盖）
@@ -18,7 +18,7 @@
 ```
 
 - **GitHub → Gitee 延迟**：GitHub `push` 后立即触发，通常 **1 分钟内**到达 Gitee。
-- **Gitee → GitHub 延迟**：通过每 5 分钟的 `schedule` 定时轮询发现 Gitee 更新（GitHub 定时任务在高峰期可能额外延迟数分钟）。想立即同步可在 Actions 页面点 **Run workflow** 手动触发。
+- **Gitee → GitHub 延迟**：Gitee 侧更新默认**不会自动发现**——生成的 workflow 不配置定时触发，需在 Actions 页面点 **Run workflow** 手动触发；若需要定时收敛，可在 workflow 中自行添加 `schedule`（例如 `- cron: '*/30 * * * *'`，注意 GitHub 定时任务在高峰期可能额外延迟数分钟）。
 - **防循环双保险**：
   1. 同步回推 GitHub 使用 Actions 内置的 `GITHUB_TOKEN`，按 GitHub 官方机制不会因此再次触发 `push` 工作流；
   2. 同步逻辑本身幂等：每次先比较两端引用 SHA，已一致则不做任何 `push`（快照内容未变也不重写），收敛后自然停止。
@@ -98,7 +98,7 @@ git commit -m "chore: add GitSync bidirectional sync"
 git push
 ```
 
-> **注意**：`.github/workflows/gitsync.yml` 必须合入仓库的**默认分支**（如 `main`），GitHub 的 `schedule` 定时任务只从默认分支读取生效。推送后也可立即去 GitHub 仓库 **Actions → GitSync (GitHub <-> Gitee) → Run workflow** 手动执行第一次同步。
+> **注意**：`.github/workflows/gitsync.yml` 必须合入仓库的**默认分支**（如 `main`）才会生效（若后续自行启用 `schedule` 定时任务，同样只从默认分支读取）。推送后也可立即去 GitHub 仓库 **Actions → GitSync (GitHub <-> Gitee) → Run workflow** 手动执行第一次同步。
 
 ### 方式二：手动在仓库中添加 Workflow
 
@@ -113,8 +113,6 @@ on:
   push:
     branches: ['**']
     tags: ['**']
-  schedule:
-    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -202,10 +200,12 @@ jobs:
 
 Gitee 目标分支同理：如果 Gitee 开启了保护分支导致推送被拒，需在 Gitee 仓库管理页调整保护分支规则或允许令牌对应用户推送。
 
-### 2. GitHub `schedule` 定时任务的官方限制
+### 2. 定时触发（默认关闭，需自行启用）
+
+生成的 workflow 默认只含 `push`（全分支/标签）与 `workflow_dispatch`，不配置定时触发。需要定时收敛 Gitee 侧更新时，可在 workflow 中自行加回 `schedule`；启用后受 GitHub 官方限制：
 
 - **仅在默认分支生效**：workflow 文件必须存在于默认分支上，`schedule` 才会按点触发。
-- **可能有排队延迟**：GitHub Actions 定时任务不保证严格准点（`:00` 或 `:05` 整点高负载时可能晚几分钟），但同步结果幂等，晚跑或连跑都不会出错。
+- **可能有排队延迟**：GitHub Actions 定时任务不保证严格准点，但同步结果幂等，晚跑或连跑都不会出错。
 - **长期不活跃可能暂停**：公开仓库连续 60 天没有任何仓库活动（push 等）时，GitHub 会自动暂停 `schedule` 工作流，需要到 Actions 页面手动重新启用；私有仓库或活跃仓库不受明显影响。
 - **随时手动执行**：任何情况下都可以在 **Actions → GitSync (GitHub <-> Gitee) → Run workflow** 立即触发一次完整双向同步（`workflow_dispatch`）。
 

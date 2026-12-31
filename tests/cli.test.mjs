@@ -108,7 +108,8 @@ test('init 生成自包含双向 workflow 并输出手动 Secret 指引，含防
   const scriptOriginal = fs.readFileSync(SYNC_SCRIPT_PATH, 'utf8').replace(/\r\n/g, '\n').replace(/\n+$/, '');
   assert.equal(extractInlineScript(yaml), scriptOriginal, 'inline script must match scripts/sync.sh exactly');
 
-  assert.ok(yaml.includes("cron: '*/5 * * * *'"), 'must include 5-minute schedule');
+  assert.ok(!yaml.includes('schedule:'), 'default workflow must not configure a schedule (enable it manually when wanted)');
+  assert.ok(!yaml.includes('cron:'), 'default workflow must not configure cron');
   assert.ok(yaml.includes('workflow_dispatch:'), 'must include manual trigger');
   assert.ok(/branches:\s*\n\s*- '\*\*'/.test(yaml), 'must trigger on all branches');
   assert.ok(/tags:\s*\n\s*- '\*\*'/.test(yaml), 'must trigger on all tags');

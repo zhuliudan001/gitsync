@@ -19,6 +19,15 @@ GITEE_REPO="${GITEE_REPO:-}"
 GITEE_AUTH_USER="${GITEE_AUTH_USER:-}"
 CONFLICT_ISSUE_TITLE="[GitSync] 同步冲突待处理"
 
+# 只读 API（Gitee 预检 /user、目标仓库检查、默认分支查询、GitHub Issues 列表）的限流/网络重试：
+# 仅对 HTTP 429、5xx 与 curl 网络错误（RESP_CODE=000，含 curl 28/35/56）退避重试；
+# 401/403/404 等确定性结果立即返回，不浪费等待时间。
+# 首次 + 最多 3 次重试，间隔默认 15s/30s/60s；API_RETRY_BUDGET 是本轮累计等待上限，
+# 避免多个调用点在同一轮里叠加退避而逼近 job 超时（workflow 超时 15 分钟）。
+API_RETRY_DELAYS="${GITSYNC_API_RETRY_DELAYS:-15 30 60}"
+API_RETRY_BUDGET="${GITSYNC_API_RETRY_BUDGET:-120}"
+API_RETRY_SPENT=0
+
 if [ -z "$GITEE_TOKEN" ]; then
   echo "错误：必须设置 GITEE_TOKEN（Gitee 私人令牌，需 projects 权限；自动识别用户名需 user_info 权限）。" >&2
   exit 1
